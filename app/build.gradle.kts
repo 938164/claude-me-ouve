@@ -9,13 +9,15 @@ android {
         applicationId = "br.lucas.claudemeouve"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
+    androidResources { noCompress += listOf("mdl", "fst", "int", "conf", "mat", "txt") }
 }
 dependencies {
-    implementation("ai.picovoice:porcupine-android:4.0.2")
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("androidx.core:core-ktx:1.13.1")
 }

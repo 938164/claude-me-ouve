@@ -28,11 +28,8 @@ class MainActivity : Activity() {
     private lateinit var store: Store
     private lateinit var statusTv: TextView
     private lateinit var logTv: TextView
-    private lateinit var wakeTv: TextView
     private lateinit var toggle: Button
     private lateinit var antKey: EditText
-    private lateinit var picoKey: EditText
-    private val PICK_PPN = 7
 
     private val ink = Color.parseColor("#F2EDE6")
     private val mute = Color.parseColor("#A39A90")
@@ -68,20 +65,13 @@ class MainActivity : Activity() {
         statusTv = text(Bus.status, 18f, clay, true)
         toggle = button("Ligar", true) { toggleService() }
 
-        text("Chaves", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
-        text("Ficam guardadas só neste celular.", 14f, mute)
+        text("Chave da Anthropic", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
+        text("Fica guardada só neste celular.", 14f, mute)
         antKey = field("Chave da API da Anthropic (sk-ant-…)", store.anthropicKey)
-        picoKey = field("AccessKey da Picovoice", store.picovoiceKey)
-        button("Salvar chaves") { saveKeys(); toast("Chaves salvas") }
+        button("Salvar chave") { saveKeys(); toast("Chave salva") }
 
         text("Palavra de ativação", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
-        wakeTv = text("", 15f, mute)
-        button("Carregar arquivo da palavra (.ppn)") {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
-            }, PICK_PPN)
-        }
-        button("Voltar para \"Jarvis\"") { File(filesDir, "wake.ppn").delete(); refreshWake(); restartIfRunning() }
+        text("Diga \"Claude, me ouve?\". Ele reage a \"me ouve\" no meio da frase, então \"Ei, me ouve\" também funciona.", 15f, mute)
 
         text("Modelo", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
         val rg = RadioGroup(this)
@@ -110,7 +100,6 @@ class MainActivity : Activity() {
         logTv = text("", 15f).apply { setTextIsSelectable(true) }
 
         setContentView(ScrollView(this).apply { addView(col); setBackgroundColor(Color.parseColor("#121110")) })
-        refreshWake()
 
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -132,29 +121,17 @@ class MainActivity : Activity() {
         logTv.text = Bus.all().reversed().joinToString("\n\n")
     }
 
-    private fun refreshWake() {
-        wakeTv.text = if (File(filesDir, "wake.ppn").exists())
-            "Usando a sua palavra personalizada (\"Claude, me ouve\")."
-        else "Usando \"Jarvis\" (já vem pronta). Para usar \"Claude, me ouve\", crie a palavra no site da Picovoice e carregue o arquivo .ppn aqui."
-    }
-
-    private fun saveKeys() { store.anthropicKey = antKey.text.toString(); store.picovoiceKey = picoKey.text.toString() }
+    private fun saveKeys() { store.anthropicKey = antKey.text.toString() }
 
     private fun toggleService() {
         if (Bus.running) {
             startService(Intent(this, VoiceService::class.java).setAction(VoiceService.ACTION_STOP)); return
         }
         saveKeys()
-        if (store.anthropicKey.isBlank() || store.picovoiceKey.isBlank()) { toast("Preencha as duas chaves primeiro"); return }
+        if (store.anthropicKey.isBlank()) { toast("Cole a chave da Anthropic primeiro"); return }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return
         }
-        startForegroundService(Intent(this, VoiceService::class.java))
-    }
-
-    private fun restartIfRunning() {
-        if (!Bus.running) return
-        stopService(Intent(this, VoiceService::class.java))
         startForegroundService(Intent(this, VoiceService::class.java))
     }
 
@@ -164,18 +141,6 @@ class MainActivity : Activity() {
         try {
             startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
         } catch (e: Exception) { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == PICK_PPN && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            try {
-                contentResolver.openInputStream(uri)!!.use { inp -> File(filesDir, "wake.ppn").outputStream().use { inp.copyTo(it) } }
-                toast("Palavra carregada"); refreshWake(); restartIfRunning()
-            } catch (e: Exception) { toast("Não consegui ler o arquivo") }
-        }
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()

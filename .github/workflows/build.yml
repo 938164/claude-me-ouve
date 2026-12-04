@@ -20,8 +20,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Baixar modelo em português da Picovoice
-        run: curl -fsSL -o app/src/main/assets/porcupine_params_pt.pv https://raw.githubusercontent.com/Picovoice/porcupine/v4.0/lib/common/porcupine_params_pt.pv || curl -fsSL -o app/src/main/assets/porcupine_params_pt.pv https://raw.githubusercontent.com/Picovoice/porcupine/master/lib/common/porcupine_params_pt.pv
+      - name: Baixar modelo de voz em português (Vosk)
+        run: |
+          curl -fsSL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-pt-0.3.zip
+          unzip -q model.zip
+          mkdir -p app/src/main/assets
+          mv vosk-model-small-pt-0.3 app/src/main/assets/model-pt
+          du -sh app/src/main/assets/model-pt
       - name: Compilar
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Renomear

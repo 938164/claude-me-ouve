@@ -1,7 +1,5 @@
 package br.lucas.claudemeouve
 
-import ai.picovoice.porcupine.Porcupine
-import ai.picovoice.porcupine.PorcupineManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -27,6 +25,10 @@ import androidx.core.app.ServiceCompat
 import java.io.File
 import java.text.Normalizer
 import java.util.Locale
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.SpeechService
 
 /**
  * Fica rodando em primeiro plano (com notificação fixa) ouvindo a palavra de ativação.
@@ -41,7 +43,9 @@ class VoiceService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var store: Store
-    private var porcupine: PorcupineManager? = null
+    private var model: Model? = null
+    private var wakeSvc: SpeechService? = null
+    private var loading = false
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -49,7 +53,7 @@ class VoiceService : Service() {
     private val beep by lazy { ToneGenerator(AudioManager.STREAM_MUSIC, 70) }
     private var misses = 0
     private var history = mutableListOf<Pair<String, String>>()
-    private var wakeName = "Jarvis"
+    private val wakeName = "Claude, me ouve?"
     private val actions by lazy { Actions(this) }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -77,37 +81,61 @@ class VoiceService : Service() {
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "claudemeouve:escuta").apply { acquire() }
         }
         Bus.running = true
-        if (porcupine == null) buildPorcupine()
-        startWake()
+        if (model == null) loadModel() else startWake()
         return START_STICKY
     }
 
-    private fun buildPorcupine() {
-        try {
-            val custom = File(filesDir, "wake.ppn")
-            val b = PorcupineManager.Builder().setAccessKey(store.picovoiceKey).setSensitivity(0.6f)
-            if (custom.exists()) {
-                b.setKeywordPaths(arrayOf(custom.absolutePath)).setModelPath("porcupine_params_pt.pv")
-                wakeName = "Claude, me ouve"
-            } else {
-                b.setKeywords(arrayOf(Porcupine.BuiltInKeyword.JARVIS))
-                wakeName = "Jarvis"
+    /** Copia o modelo de voz em português dos assets (só na primeira vez) e carrega. */
+    private fun loadModel() {
+        if (loading) return
+        loading = true
+        status("Preparando o ouvido (só demora na primeira vez)…")
+        Thread {
+            try {
+                val dir = File(filesDir, "model-pt")
+                if (!File(dir, ".ok").exists()) { dir.deleteRecursively(); copyAssets("model-pt", dir); File(dir, ".ok").writeText("1") }
+                val m = Model(dir.absolutePath)
+                main.post { model = m; loading = false; startWake() }
+            } catch (e: Exception) {
+                main.post { loading = false; Bus.log("⚠ Não consegui carregar o reconhecimento de voz: ${e.message}"); stopSelf() }
             }
-            porcupine = b.build(applicationContext) { _ -> main.post { onWake() } }
-        } catch (e: Exception) {
-            Bus.log("⚠ Não consegui ligar a palavra de ativação: ${e.message}")
-            Bus.setStatus("Erro na palavra de ativação")
-            stopSelf()
-        }
+        }.start()
     }
+
+    private fun copyAssets(path: String, to: File) {
+        val list = assets.list(path) ?: emptyArray()
+        if (list.isEmpty()) { to.parentFile?.mkdirs(); assets.open(path).use { i -> to.outputStream().use { i.copyTo(it) } }; return }
+        to.mkdirs()
+        for (f in list) copyAssets("$path/$f", File(to, f))
+    }
+
+    private val wakeRx = Regex("\\b(me|mi|ma) (ouve|ouvi|houve|ouvem|escuta)\\b")
 
     private fun startWake() {
         misses = 0
-        try { porcupine?.start() } catch (e: Exception) { Bus.log("⚠ ${e.message}") }
+        val m = model ?: return
+        stopWake()
+        try {
+            val svc = SpeechService(Recognizer(m, 16000f), 16000f)
+            wakeSvc = svc
+            svc.startListening(object : org.vosk.android.RecognitionListener {
+                private var fired = false
+                private fun check(json: String, key: String) {
+                    if (fired) return
+                    val t = norm(JSONObject(json).optString(key))
+                    if (t.isNotBlank() && wakeRx.containsMatchIn(t)) { fired = true; main.post { onWake() } }
+                }
+                override fun onPartialResult(hypothesis: String) = check(hypothesis, "partial")
+                override fun onResult(hypothesis: String) = check(hypothesis, "text")
+                override fun onFinalResult(hypothesis: String) {}
+                override fun onError(exception: Exception) { Bus.log("⚠ ${exception.message}") }
+                override fun onTimeout() {}
+            })
+        } catch (e: Exception) { Bus.log("⚠ ${e.message}") }
         status("Esperando: \"$wakeName\"")
     }
 
-    private fun stopWake() { try { porcupine?.stop() } catch (_: Exception) {} }
+    private fun stopWake() { try { wakeSvc?.stop(); wakeSvc?.shutdown() } catch (_: Exception) {}; wakeSvc = null }
 
     private fun onWake() {
         stopWake()
@@ -218,7 +246,7 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         Bus.running = false
-        stopWake(); porcupine?.delete(); porcupine = null
+        stopWake(); model?.close(); model = null
         recognizer?.destroy(); recognizer = null
         tts?.shutdown(); tts = null
         try { beep.release() } catch (_: Exception) {}

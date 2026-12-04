@@ -11,9 +11,6 @@ class Store(ctx: Context) {
     var anthropicKey: String
         get() = p.getString("anthropic_key", "") ?: ""
         set(v) = p.edit().putString("anthropic_key", v.trim()).apply()
-    var picovoiceKey: String
-        get() = p.getString("picovoice_key", "") ?: ""
-        set(v) = p.edit().putString("picovoice_key", v.trim()).apply()
     var model: String
         get() = p.getString("model", "claude-haiku-5-5") ?: "claude-haiku-5-5"
         set(v) = p.edit().putString("model", v).apply()
