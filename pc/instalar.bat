@@ -11,14 +11,18 @@ if errorlevel 1 (
   pause
   exit /b
 )
-if not exist venv python -m venv venv
+echo [1/4] Criando o ambiente do Python (1 a 3 minutos, sem mensagens)...
+if not exist venv\Scripts\activate.bat python -m venv venv
 call venv\Scripts\activate.bat
+echo [2/4] Instalando as bibliotecas...
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+echo [3/4] Modelo de voz...
 if not exist model-pt (
   echo Baixando o modelo de voz em portugues...
   powershell -NoProfile -Command "Invoke-WebRequest https://alphacephei.com/vosk/models/vosk-model-small-pt-0.3.zip -OutFile model.zip; Expand-Archive model.zip -DestinationPath . -Force; Rename-Item vosk-model-small-pt-0.3 model-pt; Remove-Item model.zip"
 )
+echo [4/4] Configuracao...
 if not exist config.json call configurar.bat
 powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\Claude me ouve.lnk'); $s.TargetPath='%~dp0iniciar.bat'; $s.WorkingDirectory='%~dp0'; $s.Save()"
 echo.
