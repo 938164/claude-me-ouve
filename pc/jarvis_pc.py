@@ -388,21 +388,41 @@ class Jarvis:
 
     # --- interrupção: enquanto fala ou trabalha, se o Lucas falar, para
     def barge_watch(self):
+        """Para quando ouvir "Claude", uma palavra de parada, palavras novas (não eco) ou a voz dele acima do eco."""
         rec = KaldiRecognizer(self.model, RATE)
         while True:
             if not self.barge_on.is_set():
-                time.sleep(0.05); rec.Reset(); continue
+                time.sleep(0.05); rec.Reset(); baseline, loud, n = -1.0, 0, 0; continue
             try:
                 data = self.ears.q.get(timeout=0.2)
             except queue.Empty:
                 continue
+            # 1) volume: cada bloco tem 250 ms
+            rms = float(np.sqrt(np.mean(np.frombuffer(data, np.int16).astype(np.float64) ** 2)))
+            n += 1
+            if n <= 5:
+                baseline = rms if baseline < 0 else max(baseline * 0.8 + rms * 0.2, baseline * 0.95)
+            else:
+                limit = max(baseline * 2.4, 700.0)
+                if rms > limit:
+                    loud += 1
+                else:
+                    loud, baseline = 0, baseline * 0.9 + rms * 0.1
+                if loud >= 2:
+                    self._fire("voz"); continue
+            # 2) palavras
             txt = json.loads(rec.Result())["text"] if rec.AcceptWaveform(data) else json.loads(rec.PartialResult())["partial"]
-            words = [w for w in norm(txt).split() if len(w) >= 2]
-            fresh = [w for w in words if w not in self.mouth.spoken]
-            if len(fresh) >= 2 or any(w in STOP_WORDS for w in fresh):
-                self.interrupt_flag.set()
-                self.brain.cancel = True
-                self.barge_on.clear()
+            fresh = [w for w in norm(txt).split() if len(w) >= 3 and w not in self.mouth.spoken]
+            called = any(w.startswith(("claud", "clod", "clau")) for w in fresh)
+            if called or len(fresh) >= 2 or any(w in STOP_WORDS for w in fresh):
+                self._fire(txt)
+
+    def _fire(self, why):
+        if self.barge_on.is_set():
+            self.ui.add(f"✋ ({why})")
+            self.interrupt_flag.set()
+            self.brain.cancel = True
+            self.barge_on.clear()
 
     def wait_wake(self):
         self.ui.set_status('Esperando: "Claude, me ouve?"')

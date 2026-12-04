@@ -14,7 +14,7 @@ import org.vosk.Recognizer
  * Microfone contínuo com reconhecimento offline (Vosk).
  * echoCancel = true usa a fonte de "chamada" com cancelamento de eco, para ouvir o Lucas enquanto o app fala.
  */
-class MicLoop(private val model: Model, private val echoCancel: Boolean, private val onText: (String, Boolean) -> Unit) {
+class MicLoop(private val model: Model, private val echoCancel: Boolean, private val onLevel: ((Double) -> Unit)? = null, private val onText: (String, Boolean) -> Unit) {
     @Volatile private var running = false
     private var thread: Thread? = null
 
@@ -26,20 +26,29 @@ class MicLoop(private val model: Model, private val echoCancel: Boolean, private
             val rate = 16000
             val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val src = if (echoCancel) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
-            val rec = try { AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192)) }
-                      catch (e: Exception) { running = false; return@Thread }
+            var rec = try { AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192)) } catch (e: Exception) { null }
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec?.release()
+                rec = try { AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192)) }
+                      catch (e: Exception) { running = false; Bus.log("⚠ Microfone ocupado"); return@Thread }
+            }
             var aec: AcousticEchoCanceler? = null; var ns: NoiseSuppressor? = null
             if (echoCancel) {
                 if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
                 if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
             }
             val r = Recognizer(model, rate.toFloat())
-            val buf = ShortArray(2048)
+            val buf = ShortArray(1600)   // 100 ms
             try {
                 rec.startRecording()
                 while (running) {
                     val n = rec.read(buf, 0, buf.size)
                     if (n <= 0) continue
+                    if (onLevel != null) {
+                        var sum = 0.0
+                        for (k in 0 until n) sum += buf[k].toDouble() * buf[k]
+                        onLevel.invoke(Math.sqrt(sum / n))
+                    }
                     if (r.acceptWaveForm(buf, n)) {
                         val t = JSONObject(r.result).optString("text")
                         if (t.isNotBlank()) onText(t, true)

@@ -21,6 +21,15 @@ class JarvisAccessibility : AccessibilityService() {
     override fun onUnbind(intent: android.content.Intent?): Boolean { instance = null; return super.onUnbind(intent) }
     override fun onDestroy() { instance = null; super.onDestroy() }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    /** Volume para baixo enquanto ele fala ou trabalha = parar e ouvir. */
+    override fun onKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN && Bus.busy) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN) Bus.interrupt?.invoke()
+            return true
+        }
+        return false
+    }
     override fun onInterrupt() {}
 
     /** Lista numerada do que está na tela. */

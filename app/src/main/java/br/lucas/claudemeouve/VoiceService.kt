@@ -35,6 +35,7 @@ import java.util.Locale
 class VoiceService : Service() {
     companion object {
         const val ACTION_STOP = "stop"
+        const val ACTION_HUSH = "hush"
         private const val CH = "voz"
         private const val NOTIF = 1
     }
@@ -64,6 +65,7 @@ class VoiceService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Bus.interrupt = { main.post { if (st == St.SPEAK || st == St.THINK) { Bus.log("✋ (botão)"); interrupt() } } }
         store = Store(this)
         actions = Actions(this, store)
         history = store.history()
@@ -76,6 +78,7 @@ class VoiceService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_HUSH) { Bus.interrupt?.invoke(); return START_STICKY }
         val type = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         ServiceCompat.startForeground(this, NOTIF, notification("Ligando…"), type)
         if (wakeLock == null) wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
@@ -130,15 +133,33 @@ class VoiceService : Service() {
     }
 
     // ---------- interrupção (barge-in) ----------
+    /**
+     * Interrupção: para quando ouvir "Claude", uma palavra de parada, qualquer palavra nova
+     * que não seja eco da própria fala, ou a voz dele bem mais alta que o eco do alto-falante.
+     */
     private fun startBarge() {
         val m = model ?: return
         if (bargeMic != null) return
         val myGen = gen
-        bargeMic = MicLoop(m, true) { text, _ ->
-            val words = norm(text).split(" ").filter { it.length >= 2 }
-            val fresh = words.filter { it !in spoken }
-            val stopWord = fresh.any { it in setOf("para", "pare", "espera", "chega", "calma", "cancela", "nao") }
-            if (fresh.size >= 2 || stopWord) main.post { if (gen == myGen) interrupt() }
+        var baseline = -1.0
+        var loud = 0
+        var samples = 0
+        val fire = { why: String -> main.post { if (gen == myGen && (st == St.SPEAK || st == St.THINK)) { Bus.log("✋ ($why)"); interrupt() } } }
+        bargeMic = MicLoop(m, true, onLevel = { rms ->
+            samples++
+            if (samples <= 12) {                       // 1,2 s aprendendo o nível do eco/ambiente
+                baseline = if (baseline < 0) rms else maxOf(baseline * 0.85 + rms * 0.15, baseline * 0.95)
+                return@MicLoop
+            }
+            val limit = maxOf(baseline * (if (st == St.SPEAK) 2.4 else 3.0), 900.0)
+            if (rms > limit) loud++ else { loud = 0; baseline = baseline * 0.95 + rms * 0.05 }
+            if (loud >= 4) { loud = 0; fire("voz") }          // ~0,4 s de voz acima do eco
+        }) { text, _ ->
+            val words = norm(text).split(" ").filter { it.length >= 3 }
+            val fresh = words.filter { it !in spoken }      // ignora o eco da própria fala
+            val called = fresh.any { it.startsWith("claud") || it.startsWith("clod") || it.startsWith("clau") }
+            val stopWord = fresh.any { it in setOf("para", "pare", "espera", "chega", "calma", "cancela", "perai") }
+            if (called || stopWord || fresh.size >= 2) fire(text)
         }.also { it.start() }
     }
 
@@ -280,6 +301,7 @@ class VoiceService : Service() {
     }
 
     private fun status(s: String) {
+        Bus.busy = st == St.SPEAK || st == St.THINK
         Bus.setStatus(s)
         getSystemService(NotificationManager::class.java).notify(NOTIF, notification(s))
     }
@@ -293,12 +315,14 @@ class VoiceService : Service() {
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(open)
+            .addAction(0, "Parar e ouvir", PendingIntent.getService(this, 2, Intent(this, VoiceService::class.java).setAction(ACTION_HUSH), PendingIntent.FLAG_IMMUTABLE))
             .addAction(0, "Desligar", stop)
             .build()
     }
 
     override fun onDestroy() {
         st = St.OFF; gen++
+        Bus.interrupt = null
         ClaudeClient.cancel = true
         Bus.running = false
         stopAllMics()

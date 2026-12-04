@@ -44,6 +44,8 @@ object Bus {
     var status: String = "Desligado"
         private set
     var running = false
+    @Volatile var busy = false
+    var interrupt: (() -> Unit)? = null
     private val lines = ArrayDeque<String>()
 
     fun log(line: String) {
