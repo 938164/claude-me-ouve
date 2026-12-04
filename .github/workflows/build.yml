@@ -1,0 +1,36 @@
+name: Gerar APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Baixar modelo em português da Picovoice
+        run: curl -fsSL -o app/src/main/assets/porcupine_params_pt.pv https://raw.githubusercontent.com/Picovoice/porcupine/v4.0/lib/common/porcupine_params_pt.pv || curl -fsSL -o app/src/main/assets/porcupine_params_pt.pv https://raw.githubusercontent.com/Picovoice/porcupine/master/lib/common/porcupine_params_pt.pv
+      - name: Compilar
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Renomear
+        run: cp app/build/outputs/apk/debug/app-debug.apk ClaudeMeOuve.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeMeOuve
+          path: ClaudeMeOuve.apk
+      - name: Publicar versão
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Claude, me ouve? (build ${{ github.run_number }})
+          files: ClaudeMeOuve.apk
