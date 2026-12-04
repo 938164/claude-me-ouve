@@ -15,8 +15,14 @@ echo [1/4] Criando o ambiente do Python (1 a 3 minutos, sem mensagens)...
 if not exist venv\Scripts\activate.bat python -m venv venv
 call venv\Scripts\activate.bat
 echo [2/4] Instalando as bibliotecas...
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install --no-cache-dir --upgrade pip
+pip install --no-cache-dir -r requirements.txt
+if errorlevel 1 (
+  echo.
+  echo ERRO ao instalar as bibliotecas. Tire um print desta janela e mande para o Claude.
+  pause
+  exit /b
+)
 echo [3/4] Modelo de voz...
 if not exist model-pt (
   echo Baixando o modelo de voz em portugues...

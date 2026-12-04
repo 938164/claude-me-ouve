@@ -541,6 +541,8 @@ def main():
         except SystemExit:
             pass
         except Exception as e:
+            import traceback
+            (BASE / "erro.txt").write_text(traceback.format_exc(), encoding="utf-8")
             ui.set_status("Erro: " + str(e)[:60])
             ui.add(repr(e))
 
