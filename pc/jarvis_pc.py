@@ -57,7 +57,7 @@ def norm(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s)).strip()
 
 
-WAKE = re.compile(r"\b(me|mi|ma) (ouve|ouvi|houve|ouvem|escuta)\b")
+WAKE = re.compile(r"\b(claud\w*|clau\w*|clod\w*)\b|\b(me|mi|ma|meu)? ?(ouve|ouvi|houve|ouvem|ouvir|ouca|escuta)\b")
 BYE = re.compile(r"\b(tchau|ate mais|ate logo|e so isso|era so isso|pode descansar|valeu claude|obrigado claude)\b")
 STOP_WORDS = {"para", "pare", "espera", "chega", "calma", "cancela", "nao"}
 
@@ -71,11 +71,16 @@ class Window:
         self.root.title("Claude, me ouve?")
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#121110")
-        w, h = 380, 230
+        w, h = 400, 300
         sw = self.root.winfo_screenwidth()
         self.root.geometry(f"{w}x{h}+{sw - w - 20}+40")
         self.status = tk.Label(self.root, text="Ligando…", fg="#d97757", bg="#121110", font=("Segoe UI", 14, "bold"), anchor="w")
         self.status.pack(fill="x", padx=12, pady=(10, 4))
+        self.heard = tk.Label(self.root, text="", fg="#a39a90", bg="#121110", font=("Segoe UI", 9), anchor="w")
+        self.heard.pack(fill="x", padx=12)
+        self.wake_now = threading.Event()
+        tk.Button(self.root, text="Falar agora", command=self.wake_now.set, bg="#d97757", fg="white", bd=0,
+                  font=("Segoe UI", 10, "bold")).pack(fill="x", padx=12, pady=4)
         self.log = tk.Text(self.root, bg="#1c1a18", fg="#f2ede6", font=("Segoe UI", 10), wrap="word", height=8, bd=0)
         self.log.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         self.q = queue.Queue()
@@ -86,6 +91,8 @@ class Window:
             kind, text = self.q.get()
             if kind == "status":
                 self.status.config(text=text)
+            elif kind == "heard":
+                self.heard.config(text=text)
             else:
                 self.log.insert("end", text + "\n")
                 self.log.see("end")
@@ -93,6 +100,9 @@ class Window:
 
     def set_status(self, t):
         self.q.put(("status", t))
+
+    def set_heard(self, t):
+        self.q.put(("heard", t))
 
     def add(self, t):
         print(t)
@@ -103,9 +113,10 @@ class Window:
 class Ears:
     """Um único fluxo do microfone; quem estiver ouvindo pega os pedaços da fila."""
 
-    def __init__(self):
+    def __init__(self, device=None):
         self.q = queue.Queue()
-        self.stream = sd.RawInputStream(samplerate=RATE, blocksize=4000, dtype="int16", channels=1,
+        self.name = sd.query_devices(device if device is not None else sd.default.device[0])["name"]
+        self.stream = sd.RawInputStream(samplerate=RATE, blocksize=4000, dtype="int16", channels=1, device=device,
                                         callback=lambda data, n, t, s: self.q.put(bytes(data)))
         self.stream.start()
 
@@ -377,7 +388,8 @@ class Jarvis:
             ui.set_status("Falta a chave: rode configurar.bat")
             raise SystemExit
         self.model = Model(str(MODEL_DIR))
-        self.ears = Ears()
+        self.ears = Ears(self.cfg.get("mic"))
+        ui.add("🎤 Microfone: " + self.ears.name)
         self.mouth = Mouth()
         self.pc = Computer(self.cfg, ui)
         self.brain = Brain(self.cfg, self.pc, ui)
@@ -428,10 +440,25 @@ class Jarvis:
         self.ui.set_status('Esperando: "Claude, me ouve?"')
         rec = KaldiRecognizer(self.model, RATE)
         self.ears.drain()
+        self.ui.wake_now.clear()
+        last = 0.0
         while True:
-            data = self.ears.q.get()
-            txt = json.loads(rec.Result())["text"] if rec.AcceptWaveform(data) else json.loads(rec.PartialResult())["partial"]
-            if WAKE.search(norm(txt)):
+            if self.ui.wake_now.is_set():
+                return
+            try:
+                data = self.ears.q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            level = float(np.abs(np.frombuffer(data, np.int16)).mean())
+            final = rec.AcceptWaveform(data)
+            txt = json.loads(rec.Result())["text"] if final else json.loads(rec.PartialResult())["partial"]
+            if time.time() - last > 0.3:
+                bars = "|" * min(30, int(level / 60))
+                self.ui.set_heard(f"mic {bars}  ouvi: {txt[-50:]}")
+                last = time.time()
+            if final and txt:
+                self.ui.add("👂 " + txt)
+            if txt and WAKE.search(norm(txt)):
                 return
 
     def listen(self, max_s=30, drain=True):
