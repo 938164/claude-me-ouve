@@ -53,7 +53,8 @@ Agora é $agora (horário de Brasília).
             if (cancel) return ""
             val body = JSONObject()
                 .put("model", model)
-                .put("max_tokens", 1024)
+                .put("max_tokens", 16000)
+                .put("output_config", JSONObject().put("effort", "medium"))
                 .put("system", JSONArray().put(JSONObject().put("type", "text").put("text", system(hasSecret, JarvisAccessibility.ready))))
                 .put("tools", tools)
                 .put("messages", msgs)
@@ -79,21 +80,8 @@ Agora é $agora (horário de Brasília).
             if (res.optString("stop_reason") != "tool_use" || results.length() == 0) return final.ifEmpty { "Feito." }
             msgs.put(JSONObject().put("role", "assistant").put("content", content))
             msgs.put(JSONObject().put("role", "user").put("content", results))
-            // mantém o custo baixo: leituras de tela antigas viram resumo
-            if (msgs.length() > 14) shrinkOldScreens(msgs)
         }
         return final.ifEmpty { "Parei aqui, a tarefa ficou longa demais. Quer que eu continue?" }
-    }
-
-    private fun shrinkOldScreens(msgs: JSONArray) {
-        for (i in 0 until msgs.length() - 6) {
-            val c = msgs.getJSONObject(i).opt("content") as? JSONArray ?: continue
-            for (k in 0 until c.length()) {
-                val b = c.getJSONObject(k)
-                if (b.optString("type") == "tool_result" && b.optString("content").length > 300)
-                    b.put("content", b.getString("content").take(120) + " …(tela antiga)")
-            }
-        }
     }
 
     private fun post(key: String, body: JSONObject): JSONObject {

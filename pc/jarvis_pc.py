@@ -1,0 +1,532 @@
+"""
+Claude, me ouve? - versão para o computador (Windows).
+
+Fica ouvindo "me ouve". Quando ouve, responde por voz, escuta o pedido e o Claude
+controla o computador (vê a tela, clica, digita, abre programas) até terminar.
+Se o Lucas falar enquanto ele fala ou trabalha, ele para e escuta.
+"""
+import asyncio
+import base64
+import io
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+
+import anthropic
+import edge_tts
+import mss
+import numpy as np
+import pyautogui
+import pygame
+import pyperclip
+import sounddevice as sd
+import speech_recognition as sr
+import tkinter as tk
+from PIL import Image
+from vosk import KaldiRecognizer, Model, SetLogLevel
+
+BASE = Path(__file__).resolve().parent
+CONFIG = BASE / "config.json"
+MODEL_DIR = BASE / "model-pt"
+RATE = 16000
+VOICE = "pt-BR-AntonioNeural"
+pyautogui.FAILSAFE = True          # mouse no canto superior esquerdo = parada de emergência
+SetLogLevel(-1)
+
+
+def load_config():
+    cfg = {"anthropic_key": "", "secret": "", "model": "claude-sonnet-5-5"}
+    if CONFIG.exists():
+        cfg.update(json.loads(CONFIG.read_text(encoding="utf-8")))
+    return cfg
+
+
+def norm(s: str) -> str:
+    s = unicodedata.normalize("NFD", s.lower())
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s)).strip()
+
+
+WAKE = re.compile(r"\b(me|mi|ma) (ouve|ouvi|houve|ouvem|escuta)\b")
+BYE = re.compile(r"\b(tchau|ate mais|ate logo|e so isso|era so isso|pode descansar|valeu claude|obrigado claude)\b")
+STOP_WORDS = {"para", "pare", "espera", "chega", "calma", "cancela", "nao"}
+
+
+# ---------------------------------------------------------------- janela
+class Window:
+    """Janelinha sempre por cima mostrando o estado e a conversa."""
+
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("Claude, me ouve?")
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg="#121110")
+        w, h = 380, 230
+        sw = self.root.winfo_screenwidth()
+        self.root.geometry(f"{w}x{h}+{sw - w - 20}+40")
+        self.status = tk.Label(self.root, text="Ligando…", fg="#d97757", bg="#121110", font=("Segoe UI", 14, "bold"), anchor="w")
+        self.status.pack(fill="x", padx=12, pady=(10, 4))
+        self.log = tk.Text(self.root, bg="#1c1a18", fg="#f2ede6", font=("Segoe UI", 10), wrap="word", height=8, bd=0)
+        self.log.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        self.q = queue.Queue()
+        self.root.after(100, self._pump)
+
+    def _pump(self):
+        while not self.q.empty():
+            kind, text = self.q.get()
+            if kind == "status":
+                self.status.config(text=text)
+            else:
+                self.log.insert("end", text + "\n")
+                self.log.see("end")
+        self.root.after(100, self._pump)
+
+    def set_status(self, t):
+        self.q.put(("status", t))
+
+    def add(self, t):
+        print(t)
+        self.q.put(("log", t))
+
+
+# ---------------------------------------------------------------- áudio
+class Ears:
+    """Um único fluxo do microfone; quem estiver ouvindo pega os pedaços da fila."""
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.stream = sd.RawInputStream(samplerate=RATE, blocksize=4000, dtype="int16", channels=1,
+                                        callback=lambda data, n, t, s: self.q.put(bytes(data)))
+        self.stream.start()
+
+    def drain(self):
+        while not self.q.empty():
+            self.q.get_nowait()
+
+
+class Mouth:
+    """Fala com voz neural (edge-tts) e pode ser interrompida."""
+
+    def __init__(self):
+        pygame.mixer.init()
+        self.spoken = set()
+
+    def speak(self, text: str, interrupted) -> bool:
+        """Fala o texto. Devolve False se foi interrompido."""
+        self.spoken |= set(norm(text).split())
+        f = Path(tempfile.gettempdir()) / f"jarvis_{time.time_ns()}.mp3"
+        asyncio.run(edge_tts.Communicate(text, VOICE, rate="+8%").save(str(f)))
+        pygame.mixer.music.load(str(f))
+        pygame.mixer.music.play()
+        while pygame.mixer.music.get_busy():
+            if interrupted():
+                pygame.mixer.music.stop()
+                return False
+            time.sleep(0.05)
+        try:
+            pygame.mixer.music.unload(); f.unlink()
+        except Exception:
+            pass
+        return True
+
+
+# ---------------------------------------------------------------- ferramentas do computador
+class Computer:
+    def __init__(self, cfg, ui):
+        self.cfg, self.ui = cfg, ui
+        self.authorized = False
+        self.end_requested = False
+        self.scale = 1.0
+        with mss.mss() as m:
+            mon = m.monitors[1]
+        self.w, self.h = mon["width"], mon["height"]
+        self.scale = min(1.0, 1280 / self.w)     # screenshots em até 1280px de largura
+
+    def custom_tools(self):
+        return [
+            {"name": "abrir", "description": "Abre um programa, arquivo, pasta ou site no Windows. Exemplos: 'notepad', 'calc', 'chrome', 'explorer', 'C:\\\\Users', 'https://youtube.com', 'spotify:'.",
+             "input_schema": {"type": "object", "properties": {"alvo": {"type": "string"}}, "required": ["alvo"]}},
+            {"name": "powershell", "description": "Roda um comando no PowerShell e devolve a saída. Para coisas que são mais fáceis por comando (listar arquivos, mover, informações do sistema). Ação sensível se apagar, instalar, desligar ou mexer em configurações.",
+             "input_schema": {"type": "object", "properties": {"comando": {"type": "string"}, "sensivel": {"type": "boolean", "description": "true se apaga, instala, desliga, envia algo ou muda configurações"}}, "required": ["comando", "sensivel"]}},
+            {"name": "acao_sensivel", "description": "Chame ANTES de qualquer clique ou tecla que envia mensagem/e-mail, paga, compra, apaga, publica ou confirma algo importante. Se liberado, prossiga; se bloqueado, pergunte ao Lucas.",
+             "input_schema": {"type": "object", "properties": {"o_que": {"type": "string"}}, "required": ["o_que"]}},
+            {"name": "encerrar_conversa", "description": "Use quando o Lucas se despedir.",
+             "input_schema": {"type": "object", "properties": {}}},
+        ]
+
+    def blocked(self, what):
+        if not self.cfg["secret"] or self.authorized:
+            return None
+        return (f"BLOQUEADO: '{what}' é sensível. Pergunte ao Lucas, curto, se pode e peça a palavra secreta. "
+                "Não diga qual é a palavra.")
+
+    # --- membros do computer toolset
+    def screenshot_b64(self, region=None):
+        with mss.mss() as m:
+            raw = m.grab(m.monitors[1])
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        if region:
+            x0, y0, x1, y1 = [int(v / self.scale) for v in region]
+            img = img.crop((x0, y0, x1, y1))
+            img.thumbnail((1280, 1280))
+        else:
+            img = img.resize((int(self.w * self.scale), int(self.h * self.scale)))
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return base64.b64encode(buf.getvalue()).decode()
+
+    def xy(self, c):
+        return int(c[0] / self.scale), int(c[1] / self.scale)
+
+    def mods(self, text):
+        return [k.strip().replace("super", "win") for k in text.split("+")] if text else []
+
+    def run_member(self, name, inp):
+        """Executa um membro do computer toolset. Devolve conteúdo do tool_result."""
+        if name in ("screenshot", "zoom"):
+            data = self.screenshot_b64(inp.get("region") if name == "zoom" else None)
+            return [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}]
+        if name in ("left_click", "right_click", "middle_click", "double_click", "triple_click"):
+            if inp.get("coordinate"):
+                pyautogui.moveTo(*self.xy(inp["coordinate"]))
+            btn = {"right_click": "right", "middle_click": "middle"}.get(name, "left")
+            clicks = {"double_click": 2, "triple_click": 3}.get(name, 1)
+            mods = self.mods(inp.get("text"))
+            for k in mods: pyautogui.keyDown(k)
+            pyautogui.click(button=btn, clicks=clicks, interval=0.08)
+            for k in reversed(mods): pyautogui.keyUp(k)
+        elif name == "left_click_drag":
+            pyautogui.moveTo(*self.xy(inp["start_coordinate"]))
+            pyautogui.dragTo(*self.xy(inp["coordinate"]), duration=0.4)
+        elif name == "mouse_move":
+            pyautogui.moveTo(*self.xy(inp["coordinate"]))
+        elif name == "left_mouse_down":
+            pyautogui.mouseDown()
+        elif name == "left_mouse_up":
+            pyautogui.mouseUp()
+        elif name == "cursor_position":
+            x, y = pyautogui.position()
+            return f"x={int(x * self.scale)}, y={int(y * self.scale)}"
+        elif name == "scroll":
+            if inp.get("coordinate"):
+                pyautogui.moveTo(*self.xy(inp["coordinate"]))
+            n = int(inp.get("scroll_amount", 3))
+            d = inp.get("scroll_direction", "down")
+            if d in ("up", "down"):
+                pyautogui.scroll(120 * n if d == "up" else -120 * n)
+            else:
+                pyautogui.hscroll(120 * n if d == "right" else -120 * n)
+        elif name == "type":
+            pyperclip.copy(inp["text"])           # cola pela área de transferência: funciona com acentos
+            pyautogui.hotkey("ctrl", "v")
+        elif name == "key":
+            keys = [self._key(k) for k in inp["text"].split("+")]
+            for _ in range(int(inp.get("repeat", 1))):
+                pyautogui.hotkey(*keys)
+        elif name == "hold_key":
+            keys = [self._key(k) for k in inp["text"].split("+")]
+            for k in keys: pyautogui.keyDown(k)
+            time.sleep(min(float(inp.get("duration", 1)), 10))
+            for k in reversed(keys): pyautogui.keyUp(k)
+        elif name == "wait":
+            time.sleep(min(float(inp.get("duration", 1)), 10))
+        else:
+            return f"Ação {name} não suportada."
+        time.sleep(0.35)
+        return "OK"
+
+    @staticmethod
+    def _key(k):
+        k = k.strip()
+        m = {"Return": "enter", "Enter": "enter", "Escape": "esc", "BackSpace": "backspace", "Delete": "delete",
+             "Tab": "tab", "space": "space", "super": "win", "Super_L": "win", "cmd": "win", "Page_Down": "pagedown",
+             "Page_Up": "pageup", "Up": "up", "Down": "down", "Left": "left", "Right": "right", "Home": "home", "End": "end"}
+        return m.get(k, k.lower())
+
+    def run_custom(self, name, inp):
+        if name == "abrir":
+            alvo = inp["alvo"]
+            try:
+                if alvo.startswith(("http://", "https://")):
+                    webbrowser.open(alvo)
+                else:
+                    os.startfile(alvo) if os.path.exists(alvo) else subprocess.Popen(f'start "" "{alvo}"', shell=True)
+                time.sleep(1.5)
+                return f"Abri {alvo}."
+            except Exception as e:
+                return f"Não consegui abrir: {e}"
+        if name == "powershell":
+            if inp.get("sensivel"):
+                b = self.blocked("comando: " + inp["comando"][:60])
+                if b: return b
+            try:
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", inp["comando"]], capture_output=True,
+                                   text=True, timeout=60, encoding="utf-8", errors="replace")
+                return (r.stdout + r.stderr).strip()[:4000] or "(sem saída)"
+            except Exception as e:
+                return f"Erro: {e}"
+        if name == "acao_sensivel":
+            return self.blocked(inp["o_que"]) or "LIBERADO: pode fazer."
+        if name == "encerrar_conversa":
+            self.end_requested = True
+            return "ok"
+        return "Ferramenta desconhecida."
+
+
+# ---------------------------------------------------------------- cérebro
+SYSTEM = """Você é o Claude, o Jarvis pessoal do Lucas no computador Windows dele. Ele fala, você FAZ.
+Você controla o computador: vê a tela (screenshot), clica, digita, usa atalhos, rola, abre programas e sites, e roda PowerShell.
+
+Como agir:
+- Faça a tarefa inteira, do começo ao fim. Nunca diga "não posso" sem tentar. Depois de cada ação importante, tire um screenshot para conferir.
+- Prefira atalhos e o menu Iniciar quando for mais rápido (tecla super, digitar o nome, Enter). Para sites, use abrir com o endereço.
+- Ações sensíveis (enviar mensagem ou e-mail, pagar, comprar, apagar, publicar, confirmar algo importante, instalar, desligar): chame acao_sensivel antes. Se vier BLOQUEADO, pergunte curto, tipo "Pronto para enviar. Posso? Qual a palavra secreta?" e pare. Quando o Lucas disser a palavra, o sistema libera e você continua (tire um screenshot e siga). Nunca diga qual é a palavra.
+
+Como falar (tudo é lido em voz alta):
+- Português do Brasil, natural, sem markdown, listas ou emojis.
+- Jogo curto: 1 frase, no máximo 2. Ao terminar, diga só o resultado.
+- Ele pode te interromper a qualquer momento.
+- Projetos: quando ele quiser começar um projeto, diga "Lucas, estou abrindo o projeto tal" e proponha o primeiro passo.
+- Se ele se despedir, responda curto e chame encerrar_conversa."""
+
+
+class Brain:
+    def __init__(self, cfg, pc: Computer, ui: Window):
+        self.cfg, self.pc, self.ui = cfg, pc, ui
+        self.client = anthropic.Anthropic(api_key=cfg["anthropic_key"] or None)
+        self.history = []          # [(role, texto)] das conversas anteriores
+        self.cancel = False
+        self.tools = [{"type": "computer_toolset_20260801"}] + pc.custom_tools()
+
+    def ask(self, text, say_interim):
+        self.cancel = False
+        self.history.append(("user", text))
+        msgs = []
+        for role, t in self.history[-30:]:
+            if msgs and msgs[-1]["role"] == role:
+                msgs[-1]["content"] += "\n" + t
+            else:
+                msgs.append({"role": role, "content": t})
+        while msgs and msgs[0]["role"] != "user":
+            msgs.pop(0)
+        system = SYSTEM + f"\nAgora é {datetime.now():%A, %d/%m/%Y %H:%M}. Tela: {int(self.pc.w * self.pc.scale)}x{int(self.pc.h * self.pc.scale)} px."
+        final = ""
+        for _ in range(40):
+            if self.cancel:
+                return ""
+            resp = self.client.beta.messages.create(
+                model=self.cfg["model"],
+                max_tokens=16000,
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+                output_config={"effort": "medium"},
+                system=system,
+                tools=self.tools,
+                messages=msgs,
+            )
+            if self.cancel:
+                return ""
+            if resp.stop_reason == "refusal":
+                final = "Não posso fazer isso."
+                break
+            results, said = [], []
+            for b in resp.content:
+                if b.type == "text":
+                    said.append(b.text)
+                elif b.type == "tool_use":
+                    if said:
+                        say_interim(" ".join(said)); said = []
+                    if self.cancel:
+                        return ""
+                    toolset = getattr(b, "toolset_name", None)
+                    try:
+                        out = self.pc.run_member(b.name, b.input) if toolset == "computer" else self.pc.run_custom(b.name, b.input)
+                    except Exception as e:
+                        out = f"Erro: {e}"
+                    self.ui.add(f"⚙ {b.name} {json.dumps(b.input, ensure_ascii=False)[:80]}")
+                    r = {"type": "tool_result", "tool_use_id": b.id, "content": out}
+                    if toolset:
+                        r["toolset_name"] = toolset
+                    results.append(r)
+            final = " ".join(said).strip()
+            if resp.stop_reason != "tool_use" or not results:
+                break
+            msgs.append({"role": "assistant", "content": resp.content})   # sem editar nada: só acrescenta
+            msgs.append({"role": "user", "content": results})
+        final = final or "Feito."
+        self.history.append(("assistant", final))
+        return final
+
+
+# ---------------------------------------------------------------- ciclo principal
+class Jarvis:
+    def __init__(self, ui: Window):
+        self.ui = ui
+        self.cfg = load_config()
+        if not self.cfg["anthropic_key"] and not os.environ.get("ANTHROPIC_API_KEY"):
+            ui.set_status("Falta a chave: rode configurar.bat")
+            raise SystemExit
+        self.model = Model(str(MODEL_DIR))
+        self.ears = Ears()
+        self.mouth = Mouth()
+        self.pc = Computer(self.cfg, ui)
+        self.brain = Brain(self.cfg, self.pc, ui)
+        self.auth_left = 0
+        self.interrupt_flag = threading.Event()
+        self.barge_on = threading.Event()
+        threading.Thread(target=self.barge_watch, daemon=True).start()
+
+    # --- interrupção: enquanto fala ou trabalha, se o Lucas falar, para
+    def barge_watch(self):
+        rec = KaldiRecognizer(self.model, RATE)
+        while True:
+            if not self.barge_on.is_set():
+                time.sleep(0.05); rec.Reset(); continue
+            try:
+                data = self.ears.q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            txt = json.loads(rec.Result())["text"] if rec.AcceptWaveform(data) else json.loads(rec.PartialResult())["partial"]
+            words = [w for w in norm(txt).split() if len(w) >= 2]
+            fresh = [w for w in words if w not in self.mouth.spoken]
+            if len(fresh) >= 2 or any(w in STOP_WORDS for w in fresh):
+                self.interrupt_flag.set()
+                self.brain.cancel = True
+                self.barge_on.clear()
+
+    def wait_wake(self):
+        self.ui.set_status('Esperando: "Claude, me ouve?"')
+        rec = KaldiRecognizer(self.model, RATE)
+        self.ears.drain()
+        while True:
+            data = self.ears.q.get()
+            txt = json.loads(rec.Result())["text"] if rec.AcceptWaveform(data) else json.loads(rec.PartialResult())["partial"]
+            if WAKE.search(norm(txt)):
+                return
+
+    def listen(self, max_s=30, drain=True):
+        """Grava até ele parar de falar e transcreve com o Google (melhor que o offline para frases)."""
+        self.ui.set_status("Ouvindo…")
+        if drain:
+            self.ears.drain()
+        chunks, started, silence, t0 = [], False, 0.0, time.time()
+        while time.time() - t0 < max_s:
+            data = self.ears.q.get()
+            level = np.abs(np.frombuffer(data, np.int16)).mean()
+            if level > 500:
+                started, silence = True, 0.0
+            elif started:
+                silence += 4000 / RATE
+            if started:
+                chunks.append(data)
+            if started and silence > 1.6:
+                break
+            if not started and time.time() - t0 > 7:
+                return ""
+        if not chunks:
+            return ""
+        audio = sr.AudioData(b"".join(chunks), RATE, 2)
+        try:
+            return sr.Recognizer().recognize_google(audio, language="pt-BR")
+        except sr.UnknownValueError:
+            return ""
+        except Exception:
+            rec = KaldiRecognizer(self.model, RATE)
+            rec.AcceptWaveform(b"".join(chunks))
+            return json.loads(rec.FinalResult())["text"]
+
+    def say(self, text):
+        self.ui.add("🤖 " + text)
+        self.ui.set_status("Falando… (fale para interromper)")
+        self.interrupt_flag.clear()
+        self.barge_on.set()
+        ok = self.mouth.speak(text, self.interrupt_flag.is_set)
+        self.barge_on.clear()
+        return ok and not self.interrupt_flag.is_set()
+
+    def run(self):
+        while True:
+            self.wait_wake()
+            self.ui.add("🔔 Chamado")
+            self.say("Tô te ouvindo, Lucas.")
+            misses = 0
+            cut = False
+            while True:
+                text = self.listen(drain=not cut)
+                cut = False
+                if not text:
+                    misses += 1
+                    if misses >= 2:
+                        self.ui.add("💤 Voltei a esperar você me chamar")
+                        break
+                    continue
+                misses = 0
+                raw = text
+                secret = self.cfg.get("secret", "")
+                if secret and norm(secret) in norm(raw):
+                    self.pc.authorized, self.auth_left = True, 2
+                    text = re.sub(re.escape(secret), "", raw, flags=re.I).strip() + " (o Lucas disse a palavra secreta certa: ações sensíveis liberadas)"
+                    self.ui.add("🔓 Palavra secreta confirmada")
+                self.ui.add("🗣 " + raw if text == raw else "🗣 (com palavra secreta)")
+                if BYE.search(norm(raw)) and len(raw.split()) <= 6:
+                    self.say("Beleza. É só chamar.")
+                    break
+                self.ui.set_status("Fazendo…")
+                self.mouth.spoken = set()
+                self.interrupt_flag.clear()
+                self.barge_on.set()
+                self.pc.end_requested = False
+                try:
+                    reply = self.brain.ask(text, lambda t: (self.ui.add("🤖 " + t), self.mouth.spoken.update(norm(t).split())))
+                except anthropic.AuthenticationError:
+                    reply = "A chave da Anthropic não foi aceita. Rode o configurar de novo."
+                except anthropic.RateLimitError:
+                    reply = "Muitos pedidos seguidos. Espera um pouquinho."
+                except anthropic.APIStatusError as e:
+                    reply = f"Deu erro {e.status_code} ao falar com o Claude."
+                except anthropic.APIConnectionError:
+                    reply = "Estou sem internet."
+                self.barge_on.clear()
+                if self.interrupt_flag.is_set():
+                    self.ui.add("✋ Interrompido")
+                    cut = True
+                    continue
+                self.auth_left -= 1
+                if self.auth_left <= 0:
+                    self.pc.authorized, self.auth_left = False, 0
+                if not self.say(reply):
+                    self.ui.add("✋ Interrompido")
+                    cut = True
+                    continue
+                if self.pc.end_requested:
+                    break
+
+
+def main():
+    ui = Window()
+
+    def worker():
+        try:
+            Jarvis(ui).run()
+        except SystemExit:
+            pass
+        except Exception as e:
+            ui.set_status("Erro: " + str(e)[:60])
+            ui.add(repr(e))
+
+    threading.Thread(target=worker, daemon=True).start()
+    ui.root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

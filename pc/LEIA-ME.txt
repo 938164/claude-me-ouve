@@ -1,0 +1,11 @@
+Claude, me ouve? - computador (Windows)
+
+1. Baixe esta pasta "pc" (ou o ZIP da versão) e extraia em C:\ClaudeMeOuve
+2. Dê dois cliques em instalar.bat (instala Python se faltar, as bibliotecas e o modelo de voz).
+3. Cole a chave da Anthropic e escolha a palavra secreta quando pedir.
+4. Use o atalho "Claude me ouve" na área de trabalho.
+
+Diga "Claude, me ouve?" e espere a resposta. Fale o pedido.
+Para interromper, é só falar. Com fone de ouvido funciona melhor.
+Parada de emergência: jogue o mouse no canto superior esquerdo da tela.
+Para fechar: feche a janelinha no canto da tela.

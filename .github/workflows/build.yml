@@ -29,8 +29,10 @@ jobs:
           du -sh app/src/main/assets/model-pt
       - name: Compilar
         run: gradle :app:assembleDebug --no-daemon --stacktrace
-      - name: Renomear
-        run: cp app/build/outputs/apk/debug/app-debug.apk ClaudeMeOuve.apk
+      - name: Renomear e empacotar versão do PC
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ClaudeMeOuve.apk
+          cp -r pc ClaudeMeOuve-PC && zip -qr ClaudeMeOuve-PC.zip ClaudeMeOuve-PC
       - uses: actions/upload-artifact@v4
         with:
           name: ClaudeMeOuve
@@ -40,4 +42,6 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: Claude, me ouve? (build ${{ github.run_number }})
-          files: ClaudeMeOuve.apk
+          files: |
+            ClaudeMeOuve.apk
+            ClaudeMeOuve-PC.zip
