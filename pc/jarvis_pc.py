@@ -60,6 +60,18 @@ def norm(s: str) -> str:
 WAKE = re.compile(r"\b(claud\w*|clau\w*|clod\w*)\b|\b(me|mi|ma|meu)? ?(ouve|ouvi|houve|ouvem|ouvir|ouca|escuta)\b")
 BYE = re.compile(r"\b(tchau|ate mais|ate logo|e so isso|era so isso|pode descansar|valeu claude|obrigado claude)\b")
 STOP_WORDS = {"para", "pare", "espera", "chega", "calma", "cancela", "nao"}
+# Só estas frases para acordar: o reconhecedor offline fica muito mais certeiro com lista fechada.
+WAKE_GRAMMAR = ["claude me ouve", "claudio me ouve", "claudia me ouve", "cláudio me ouve", "cláudia me ouve",
+                "me ouve", "claude", "claudio", "cláudio", "claudia", "cláudia", "[unk]"]
+WAKE_HIT = re.compile(r"\b(me ouve|claud\w* me|claud\w* ouve)\b")
+
+
+def beep():
+    try:
+        import winsound
+        winsound.Beep(880, 120)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- janela
@@ -116,9 +128,20 @@ class Ears:
     def __init__(self, device=None):
         self.q = queue.Queue()
         self.name = sd.query_devices(device if device is not None else sd.default.device[0])["name"]
+        self.noise = 150.0   # ruído de fundo (média absoluta), aprende sozinho
         self.stream = sd.RawInputStream(samplerate=RATE, blocksize=4000, dtype="int16", channels=1, device=device,
-                                        callback=lambda data, n, t, s: self.q.put(bytes(data)))
+                                        callback=self._cb)
         self.stream.start()
+
+    def _cb(self, data, n, t, s):
+        b = bytes(data)
+        lvl = float(np.abs(np.frombuffer(b, np.int16)).mean())
+        # desce rápido quando fica quieto, sobe devagar quando tem barulho constante
+        self.noise = self.noise * 0.6 + lvl * 0.4 if lvl < self.noise else self.noise + (lvl - self.noise) * 0.01
+        self.q.put(b)
+
+    def speech_limit(self):
+        return max(self.noise * 2.5, 90.0)
 
     def drain(self):
         while not self.q.empty():
@@ -415,7 +438,7 @@ class Jarvis:
             if n <= 5:
                 baseline = rms if baseline < 0 else max(baseline * 0.8 + rms * 0.2, baseline * 0.95)
             else:
-                limit = max(baseline * 2.4, 700.0)
+                limit = max(baseline * 2.4, 300.0)
                 if rms > limit:
                     loud += 1
                 else:
@@ -438,7 +461,7 @@ class Jarvis:
 
     def wait_wake(self):
         self.ui.set_status('Esperando: "Claude, me ouve?"')
-        rec = KaldiRecognizer(self.model, RATE)
+        rec = KaldiRecognizer(self.model, RATE, json.dumps(WAKE_GRAMMAR, ensure_ascii=False))
         self.ears.drain()
         self.ui.wake_now.clear()
         last = 0.0
@@ -452,13 +475,14 @@ class Jarvis:
             level = float(np.abs(np.frombuffer(data, np.int16)).mean())
             final = rec.AcceptWaveform(data)
             txt = json.loads(rec.Result())["text"] if final else json.loads(rec.PartialResult())["partial"]
+            txt = txt.replace("[unk]", "").strip()
             if time.time() - last > 0.3:
-                bars = "|" * min(30, int(level / 60))
+                bars = "|" * min(30, int(level / 30))
                 self.ui.set_heard(f"mic {bars}  ouvi: {txt[-50:]}")
                 last = time.time()
             if final and txt:
                 self.ui.add("👂 " + txt)
-            if txt and WAKE.search(norm(txt)):
+            if txt and WAKE_HIT.search(norm(txt)):
                 return
 
     def listen(self, max_s=30, drain=True):
@@ -466,28 +490,38 @@ class Jarvis:
         self.ui.set_status("Ouvindo…")
         if drain:
             self.ears.drain()
-        chunks, started, silence, t0 = [], False, 0.0, time.time()
+        beep()
+        limit = self.ears.speech_limit()   # fixa o limite antes de ele falar
+        chunks, prev, started, silence, t0 = [], None, False, 0.0, time.time()
         while time.time() - t0 < max_s:
             data = self.ears.q.get()
-            level = np.abs(np.frombuffer(data, np.int16)).mean()
-            if level > 500:
+            level = float(np.abs(np.frombuffer(data, np.int16)).mean())
+            self.ui.set_heard(f"mic {'|' * min(30, int(level / 30))}  (falando > {int(limit)})")
+            if level > limit:
+                if not started and prev:
+                    chunks.append(prev)     # não corta o comecinho da frase
                 started, silence = True, 0.0
             elif started:
                 silence += 4000 / RATE
             if started:
                 chunks.append(data)
-            if started and silence > 1.6:
+            prev = data
+            if started and silence > 1.4:
                 break
-            if not started and time.time() - t0 > 7:
+            if not started and time.time() - t0 > 8:
+                self.ui.add("🔇 Não ouvi nada")
                 return ""
         if not chunks:
             return ""
+        self.ui.set_status("Entendendo…")
         audio = sr.AudioData(b"".join(chunks), RATE, 2)
         try:
             return sr.Recognizer().recognize_google(audio, language="pt-BR")
         except sr.UnknownValueError:
+            self.ui.add("❓ Ouvi, mas não entendi. Fala de novo.")
             return ""
-        except Exception:
+        except Exception as e:
+            self.ui.add(f"⚠ Google não respondeu ({type(e).__name__}), usando o offline")
             rec = KaldiRecognizer(self.model, RATE)
             rec.AcceptWaveform(b"".join(chunks))
             return json.loads(rec.FinalResult())["text"]
