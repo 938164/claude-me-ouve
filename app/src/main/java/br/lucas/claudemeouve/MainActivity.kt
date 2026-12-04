@@ -30,6 +30,8 @@ class MainActivity : Activity() {
     private lateinit var logTv: TextView
     private lateinit var toggle: Button
     private lateinit var antKey: EditText
+    private lateinit var secretEt: EditText
+    private lateinit var a11yBtn: Button
 
     private val ink = Color.parseColor("#F2EDE6")
     private val mute = Color.parseColor("#A39A90")
@@ -70,12 +72,27 @@ class MainActivity : Activity() {
         antKey = field("Chave da API da Anthropic (sk-ant-…)", store.anthropicKey)
         button("Salvar chave") { saveKeys(); toast("Chave salva") }
 
+        text("Palavra secreta", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
+        text("Para enviar mensagem, ligar, pagar ou apagar, ele só faz depois que você falar esta palavra. Deixe vazio para ele só perguntar \"posso?\".", 14f, mute)
+        secretEt = field("Ex.: abacaxi azul", store.secret)
+        button("Salvar palavra secreta") { store.secret = secretEt.text.toString(); toast("Palavra secreta salva") }
+
+        text("Controle total do celular", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
+        text("Deixa ele ler a tela, tocar, digitar e rolar por você. Se o Android disser \"configuração restrita\": vá em Configurações > Apps > Claude, me ouve? > menu ⋮ > Permitir configurações restritas, e tente de novo.", 14f, mute)
+        a11yBtn = button("Ativar controle da tela (Acessibilidade)") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            toast("Toque em \"Claude, me ouve?\" e ative")
+        }
+        button("Abrir informações do app (configurações restritas)") {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+
         text("Palavra de ativação", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
         text("Diga \"Claude, me ouve?\". Ele reage a \"me ouve\" no meio da frase, então \"Ei, me ouve\" também funciona.", 15f, mute)
 
         text("Modelo", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
         val rg = RadioGroup(this)
-        listOf("claude-haiku-5-5" to "Haiku (rápido e barato)", "claude-sonnet-5-5" to "Sonnet (equilibrado)", "claude-opus-5-5" to "Opus (mais inteligente)")
+        listOf("claude-sonnet-5-5" to "Sonnet (recomendado para agir no celular)", "claude-haiku-5-5" to "Haiku (mais barato, erra mais)", "claude-opus-5-5" to "Opus (mais inteligente, mais caro)")
             .forEachIndexed { i, (id, label) ->
                 rg.addView(RadioButton(this).apply {
                     this.id = 100 + i; text = label; setTextColor(ink); tag = id
@@ -117,11 +134,12 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         statusTv.text = Bus.status
+        a11yBtn.text = if (JarvisAccessibility.ready) "Controle da tela: ATIVO ✓" else "Ativar controle da tela (Acessibilidade)"
         toggle.text = if (Bus.running) "Desligar" else "Ligar"
         logTv.text = Bus.all().reversed().joinToString("\n\n")
     }
 
-    private fun saveKeys() { store.anthropicKey = antKey.text.toString() }
+    private fun saveKeys() { store.anthropicKey = antKey.text.toString(); store.secret = secretEt.text.toString() }
 
     private fun toggleService() {
         if (Bus.running) {

@@ -12,8 +12,11 @@ class Store(ctx: Context) {
         get() = p.getString("anthropic_key", "") ?: ""
         set(v) = p.edit().putString("anthropic_key", v.trim()).apply()
     var model: String
-        get() = p.getString("model", "claude-haiku-5-5") ?: "claude-haiku-5-5"
-        set(v) = p.edit().putString("model", v).apply()
+        get() = p.getString("model2", "claude-sonnet-5-5") ?: "claude-sonnet-5-5"
+        set(v) = p.edit().putString("model2", v).apply()
+    var secret: String
+        get() = p.getString("secret", "") ?: ""
+        set(v) = p.edit().putString("secret", v.trim()).apply()
 
     /** Histórico: lista de pares (role, texto), no máximo 40 mensagens. */
     fun history(): MutableList<Pair<String, String>> {
