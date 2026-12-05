@@ -9,3 +9,4 @@ pyautogui
 mss
 pillow
 pyperclip
+faster-whisper

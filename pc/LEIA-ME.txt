@@ -8,4 +8,7 @@ Claude, me ouve? - computador (Windows)
 Diga "Claude, me ouve?" e espere a resposta. Fale o pedido.
 Para interromper, é só falar. Com fone de ouvido funciona melhor.
 Parada de emergência: jogue o mouse no canto superior esquerdo da tela.
-Para fechar: feche a janelinha no canto da tela.
+Ele fica ligado escondido e liga sozinho junto com o Windows.
+Atalhos na área de trabalho: "Mostrar Claude me ouve" (abre a janelinha) e "Desligar Claude me ouve" (desliga de vez).
+O X da janelinha só esconde. Para ele não ligar com o Windows, ponha "ligar_com_windows": false no config.json.
+Depois do bipe, fale o pedido. Ouvido reforçado (Whisper): rode atualizar.bat uma vez.

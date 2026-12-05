@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,8 @@ SetLogLevel(-1)
 
 
 def load_config():
-    cfg = {"anthropic_key": "", "secret": "", "model": "claude-sonnet-5-5"}
+    cfg = {"anthropic_key": "", "secret": "", "model": "claude-sonnet-5-5",
+           "janela": False, "ligar_com_windows": True, "whisper_modelo": "small"}
     if CONFIG.exists():
         cfg.update(json.loads(CONFIG.read_text(encoding="utf-8")))
     return cfg
@@ -64,6 +66,9 @@ STOP_WORDS = {"para", "pare", "espera", "chega", "calma", "cancela", "nao"}
 WAKE_GRAMMAR = ["claude me ouve", "claudio me ouve", "claudia me ouve", "cláudio me ouve", "cláudia me ouve",
                 "me ouve", "claude", "claudio", "cláudio", "claudia", "cláudia", "[unk]"]
 WAKE_HIT = re.compile(r"\b(me ouve|claud\w* me|claud\w* ouve)\b")
+WAKE_MAYBE = re.compile(r"claud|ouve")
+WAKE_CONFIRM = re.compile(r"\b(claud\w*|clod\w*|cloud\w*)\b|\bme (ouve|ouvi|houve|escuta)")
+PORT = 47613   # porta local: garante um só Claude ligado e recebe "sair"/"mostrar"
 
 
 def beep():
@@ -78,9 +83,12 @@ def beep():
 class Window:
     """Janelinha sempre por cima mostrando o estado e a conversa."""
 
-    def __init__(self):
+    def __init__(self, show=False):
         self.root = tk.Tk()
         self.root.title("Claude, me ouve?")
+        self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)   # o X só esconde; ele continua ligado
+        if not show:
+            self.root.withdraw()
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#121110")
         w, h = 400, 300
@@ -105,6 +113,12 @@ class Window:
                 self.status.config(text=text)
             elif kind == "heard":
                 self.heard.config(text=text)
+            elif kind == "cmd":
+                if text == "sair":
+                    self.root.destroy()
+                    os._exit(0)
+                if text == "mostrar":
+                    self.root.deiconify(); self.root.lift()
             else:
                 self.log.insert("end", text + "\n")
                 self.log.see("end")
@@ -112,6 +126,9 @@ class Window:
 
     def set_status(self, t):
         self.q.put(("status", t))
+
+    def command(self, c):
+        self.q.put(("cmd", c))
 
     def set_heard(self, t):
         self.q.put(("heard", t))
@@ -141,7 +158,7 @@ class Ears:
         self.q.put(b)
 
     def speech_limit(self):
-        return max(self.noise * 2.5, 90.0)
+        return max(self.noise * 2.2, 70.0)
 
     def drain(self):
         while not self.q.empty():
@@ -413,6 +430,8 @@ class Jarvis:
         self.model = Model(str(MODEL_DIR))
         self.ears = Ears(self.cfg.get("mic"))
         ui.add("🎤 Microfone: " + self.ears.name)
+        self.whisper = None
+        threading.Thread(target=self.load_whisper, daemon=True).start()
         self.mouth = Mouth()
         self.pc = Computer(self.cfg, ui)
         self.brain = Brain(self.cfg, self.pc, ui)
@@ -420,6 +439,48 @@ class Jarvis:
         self.interrupt_flag = threading.Event()
         self.barge_on = threading.Event()
         threading.Thread(target=self.barge_watch, daemon=True).start()
+
+    def load_whisper(self):
+        """Whisper roda no próprio PC e entende voz baixa muito melhor. Se não estiver instalado, usa o Google."""
+        try:
+            from faster_whisper import WhisperModel
+        except Exception:
+            self.ui.add("ℹ Ouvido reforçado não instalado (rode atualizar.bat). Usando o Google.")
+            return
+        name = self.cfg.get("whisper_modelo", "small")
+        self.ui.add(f"⏳ Carregando o ouvido reforçado ({name}). Na 1ª vez baixa uns 500 MB…")
+        try:
+            self.whisper = WhisperModel(name, device="cpu", compute_type="int8",
+                                        cpu_threads=max(2, (os.cpu_count() or 4) // 2),
+                                        download_root=str(BASE / "whisper"))
+            self.ui.add("👂 Ouvido reforçado pronto")
+        except Exception as e:
+            self.ui.add(f"⚠ Não deu para carregar o ouvido reforçado: {e}")
+
+    def transcribe(self, raw: bytes, prompt="Lucas fala em português com o assistente Claude.") -> str:
+        """Transforma o áudio em texto: Whisper local > Google > Vosk."""
+        x = np.frombuffer(raw, np.int16).astype(np.float32)
+        peak = float(np.percentile(np.abs(x), 99.5)) if len(x) else 0.0
+        if peak > 0:
+            x = np.clip(x * min(20.0, 20000.0 / peak), -32767, 32767)   # aumenta a voz baixa
+        if self.whisper is not None:
+            try:
+                segs, _ = self.whisper.transcribe(x / 32768.0, language="pt", beam_size=5,
+                                                  condition_on_previous_text=False,
+                                                  initial_prompt=prompt or None)
+                return " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.7).strip()
+            except Exception as e:
+                self.ui.add(f"⚠ Whisper falhou ({type(e).__name__}), usando o Google")
+        audio = sr.AudioData(x.astype(np.int16).tobytes(), RATE, 2)
+        try:
+            return sr.Recognizer().recognize_google(audio, language="pt-BR")
+        except sr.UnknownValueError:
+            return ""
+        except Exception as e:
+            self.ui.add(f"⚠ Google não respondeu ({type(e).__name__}), usando o offline")
+            rec = KaldiRecognizer(self.model, RATE)
+            rec.AcceptWaveform(raw)
+            return json.loads(rec.FinalResult())["text"]
 
     # --- interrupção: enquanto fala ou trabalha, se o Lucas falar, para
     def barge_watch(self):
@@ -460,11 +521,12 @@ class Jarvis:
             self.barge_on.clear()
 
     def wait_wake(self):
+        """Ouve em pedaços de fala. Se o offline já tem certeza, acorda; se só desconfia, confirma com o ouvido bom."""
         self.ui.set_status('Esperando: "Claude, me ouve?"')
         rec = KaldiRecognizer(self.model, RATE, json.dumps(WAKE_GRAMMAR, ensure_ascii=False))
         self.ears.drain()
         self.ui.wake_now.clear()
-        last = 0.0
+        seg, pre, words, in_speech, silence, last = [], [], "", False, 0.0, 0.0
         while True:
             if self.ui.wake_now.is_set():
                 return
@@ -473,17 +535,40 @@ class Jarvis:
             except queue.Empty:
                 continue
             level = float(np.abs(np.frombuffer(data, np.int16)).mean())
+            limit = self.ears.speech_limit()
             final = rec.AcceptWaveform(data)
-            txt = json.loads(rec.Result())["text"] if final else json.loads(rec.PartialResult())["partial"]
+            txt = (json.loads(rec.Result())["text"] if final else json.loads(rec.PartialResult())["partial"])
             txt = txt.replace("[unk]", "").strip()
-            if time.time() - last > 0.3:
-                bars = "|" * min(30, int(level / 30))
-                self.ui.set_heard(f"mic {bars}  ouvi: {txt[-50:]}")
-                last = time.time()
             if final and txt:
-                self.ui.add("👂 " + txt)
+                words += " " + txt
+            if time.time() - last > 0.3:
+                self.ui.set_heard(f"mic {'|' * min(30, int(level / 30))}  ouvi: {txt[-50:]}")
+                last = time.time()
             if txt and WAKE_HIT.search(norm(txt)):
                 return
+            if level > limit:
+                in_speech, silence = True, 0.0
+            elif in_speech:
+                silence += 0.25
+            if in_speech:
+                seg.append(data)
+            else:
+                pre = (pre + [data])[-2:]
+                words = words[-60:]
+            if in_speech and (silence >= 0.75 or len(seg) >= 24):
+                tail = json.loads(rec.FinalResult())["text"].replace("[unk]", "").strip()
+                heard = norm(words + " " + tail)
+                dur = len(seg) * 0.25
+                if WAKE_HIT.search(heard):
+                    return
+                # com o Whisper (local, grátis) confere toda fala curta; com o Google, só quando o offline desconfia
+                if 0.4 <= dur <= 4 and (self.whisper is not None or WAKE_MAYBE.search(heard)):
+                    t = self.transcribe(b"".join(pre + seg), prompt="")   # sem dica, para não inventar o "Claude"
+                    if t:
+                        self.ui.add("👂 " + t)
+                    if WAKE_CONFIRM.search(norm(t)):
+                        return
+                seg, pre, words, in_speech, silence = [], [], "", False, 0.0
 
     def listen(self, max_s=30, drain=True):
         """Grava até ele parar de falar e transcreve com o Google (melhor que o offline para frases)."""
@@ -514,17 +599,10 @@ class Jarvis:
         if not chunks:
             return ""
         self.ui.set_status("Entendendo…")
-        audio = sr.AudioData(b"".join(chunks), RATE, 2)
-        try:
-            return sr.Recognizer().recognize_google(audio, language="pt-BR")
-        except sr.UnknownValueError:
+        text = self.transcribe(b"".join(chunks))
+        if not text:
             self.ui.add("❓ Ouvi, mas não entendi. Fala de novo.")
-            return ""
-        except Exception as e:
-            self.ui.add(f"⚠ Google não respondeu ({type(e).__name__}), usando o offline")
-            rec = KaldiRecognizer(self.model, RATE)
-            rec.AcceptWaveform(b"".join(chunks))
-            return json.loads(rec.FinalResult())["text"]
+        return text
 
     def say(self, text):
         self.ui.add("🤖 " + text)
@@ -593,19 +671,77 @@ class Jarvis:
                     break
 
 
+def send_cmd(cmd: str) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=1) as c:
+            c.sendall(cmd.encode())
+        return True
+    except OSError:
+        return False
+
+
+def serve_cmds(srv: socket.socket, ui: Window):
+    while True:
+        c, _ = srv.accept()
+        with c:
+            ui.command(c.recv(64).decode(errors="ignore").strip())
+
+
+def shortcuts(cfg):
+    """Liga junto com o Windows e cria os atalhos Mostrar / Desligar na área de trabalho."""
+    if os.name != "nt":
+        return
+    pyw = BASE / "venv" / "Scripts" / "pythonw.exe"
+    if not pyw.exists():
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+    script = BASE / "jarvis_pc.py"
+    startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    items = [("Desktop", "Desligar Claude me ouve", "--sair"), ("Desktop", "Mostrar Claude me ouve", "--mostrar")]
+    if cfg.get("ligar_com_windows", True):
+        items.append((str(startup), "Claude me ouve", ""))
+    elif (startup / "Claude me ouve.lnk").exists():
+        (startup / "Claude me ouve.lnk").unlink()
+    ps = []
+    for folder, name, arg in items:
+        where = "[Environment]::GetFolderPath('Desktop')" if folder == "Desktop" else f"'{folder}'"
+        ps.append(f"$p={where}+'\\{name}.lnk'; if (!(Test-Path $p)) {{ $s=$w.CreateShortcut($p); "
+                  f"$s.TargetPath='{pyw}'; $s.Arguments='\"{script}\" {arg}'.Trim(); $s.WorkingDirectory='{BASE}'; $s.Save() }}")
+    cmd = "$w=New-Object -ComObject WScript.Shell; " + "; ".join(ps)
+    enc = base64.b64encode(cmd.encode("utf-16-le")).decode()
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", enc], creationflags=0x08000000, timeout=30)
+    except Exception:
+        pass
+
+
 def main():
-    ui = Window()
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg in ("--sair", "--mostrar"):
+        send_cmd(arg[2:])
+        return
+    srv = socket.socket()
+    try:
+        srv.bind(("127.0.0.1", PORT))
+    except OSError:
+        send_cmd("mostrar")    # já está ligado: só mostra a janelinha
+        return
+    srv.listen(4)
+    cfg = load_config()
+    ui = Window(show=bool(cfg.get("janela")) or arg == "--janela")
+    threading.Thread(target=serve_cmds, args=(srv, ui), daemon=True).start()
+    threading.Thread(target=shortcuts, args=(cfg,), daemon=True).start()
 
     def worker():
         try:
             Jarvis(ui).run()
         except SystemExit:
-            pass
+            ui.command("mostrar")
         except Exception as e:
             import traceback
             (BASE / "erro.txt").write_text(traceback.format_exc(), encoding="utf-8")
             ui.set_status("Erro: " + str(e)[:60])
             ui.add(repr(e))
+            ui.command("mostrar")
 
     threading.Thread(target=worker, daemon=True).start()
     ui.root.mainloop()
