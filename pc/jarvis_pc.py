@@ -167,7 +167,7 @@ class Ears:
         self.q.put(b)
 
     def speech_limit(self):
-        return max(self.noise * 2.2, 70.0)
+        return max(self.noise * 1.8, 45.0)   # pega voz baixinha
 
     def drain(self):
         while not self.q.empty():
@@ -405,7 +405,7 @@ class Computer:
                 if b: return b
             try:
                 r = subprocess.run(["powershell", "-NoProfile", "-Command", inp["comando"]], capture_output=True,
-                                   text=True, timeout=60, encoding="utf-8", errors="replace")
+                                   text=True, timeout=300, encoding="utf-8", errors="replace")
                 return (r.stdout + r.stderr).strip()[:4000] or "(sem saída)"
             except Exception as e:
                 return f"Erro: {e}"
@@ -437,6 +437,15 @@ Como falar (tudo é lido em voz alta):
 - Se ele se despedir, responda curto e chame encerrar_conversa."""
 
 
+REMOTE_RULES = """
+
+ESTA TAREFA VEIO PELO CHAT (o Lucas não está olhando a tela nem vai responder):
+- Não faça perguntas nem espere decisão: decida sozinho e termine a tarefa.
+- Se algo antigo atrapalhar (um pedido de aprovação velho, um pop-up, a tela no lugar errado), resolva: rejeite ou feche o que for antigo e siga.
+- Só diga que fez algo se uma ferramenta mostrou o resultado (ex.: o powershell listou o arquivo). Se não conseguiu, diga claramente o que faltou.
+- Não comente pedidos anteriores: cada tarefa é independente."""
+
+
 PRICES = {"haiku": (0.10, 0.50), "sonnet": (2.0, 10.0), "opus": (4.0, 20.0)}   # US$ por milhão de tokens
 
 
@@ -455,11 +464,17 @@ class Brain:
         self.cancel = False
         self.tools = [{"type": "computer_toolset_20260801"}] + pc.custom_tools()
 
-    def ask(self, text, say_interim):
+    def ask(self, text, say_interim, remote=False):
         self.cancel = False
-        self.history.append(("user", text))
+        if remote:
+            # tarefa da fila/chat: começa do zero, sem misturar com pedidos anteriores
+            hist = [("user", text)]
+        else:
+            self.history.append(("user", text))
+            hist = self.history[-30:]
         msgs = []
-        for role, t in self.history[-30:]:
+        used = []
+        for role, t in hist:
             if msgs and msgs[-1]["role"] == role:
                 msgs[-1]["content"] += "\n" + t
             else:
@@ -470,7 +485,7 @@ class Brain:
             self.pc.pick_screen()      # o jogo pode ter mudado de tela
         except Exception as e:
             self.ui.add(f"⚠ Telas: {e}")
-        system = SYSTEM + f"\nAgora é {datetime.now():%A, %d/%m/%Y %H:%M}. Tela: {int(self.pc.w * self.pc.scale)}x{int(self.pc.h * self.pc.scale)} px."
+        system = SYSTEM + (REMOTE_RULES if remote else "") + f"\nAgora é {datetime.now():%A, %d/%m/%Y %H:%M}. Tela: {int(self.pc.w * self.pc.scale)}x{int(self.pc.h * self.pc.scale)} px."
         final = ""
         spent, limit = 0.0, float(self.cfg.get("limite_por_pedido_usd", 0.15))
         for _ in range(int(self.cfg.get("max_passos", 30))):
@@ -510,6 +525,7 @@ class Brain:
                     except Exception as e:
                         out = f"Erro: {e}"
                     self.ui.add(f"⚙ {b.name} {json.dumps(b.input, ensure_ascii=False)[:80]}")
+                    used.append(b.name)
                     r = {"type": "tool_result", "tool_use_id": b.id, "content": out}
                     if toolset:
                         r["toolset_name"] = toolset
@@ -524,7 +540,10 @@ class Brain:
             msgs.append({"role": "user", "content": results})
         final = final or "Feito."
         self.ui.add(f"💲 Esse pedido custou US$ {spent:.4f}")
-        self.history.append(("assistant", final))
+        acts = f" [ações feitas de verdade: {', '.join(used)}]" if used else " [nenhuma ação no computador]"
+        if remote:
+            self.history.append(("user", "(tarefa recebida pelo chat) " + text[:300]))
+        self.history.append(("assistant", final + acts))
         return final
 
 
@@ -537,8 +556,11 @@ class Jarvis:
             ui.set_status("Falta a chave: rode configurar.bat")
             raise SystemExit
         self.remote = queue.Queue()      # pedidos que chegam por arquivo (do Claude no chat)
+        self.items, self.tries = {}, {}  # item da fila -> nome do arquivo / tentativas
         self.state = "ligando: modelo de voz"
         threading.Thread(target=self.watch_requests, daemon=True).start()
+        self.phone = set()
+        threading.Thread(target=self.ponte, daemon=True).start()
         self.model = Model(str(MODEL_DIR))
         self.state = "ligando: microfone"
         self.ears = Ears(self.cfg.get("mic"))
@@ -574,6 +596,7 @@ class Jarvis:
                     nxt = sorted(f for f in fila.glob("*.txt") if f.name != "PARAR.txt")
                     if nxt:
                         (fila / "feitos").mkdir(exist_ok=True)
+                        self.items[nxt[0].read_text(encoding="utf-8-sig").strip()] = nxt[0].name
                         nxt[0].replace(req)
                         (fila / "feitos" / nxt[0].name).write_text(datetime.now().isoformat(), encoding="utf-8")
                 if req.exists():
@@ -585,6 +608,72 @@ class Jarvis:
             except Exception:
                 pass
             time.sleep(1)
+
+    def ponte(self):
+        """Ponte com o Jarvis do celular pelo ntfy.sh: pedidos chegam em <código>-pc, respostas vão para <código>-cel."""
+        import secrets, urllib.request
+        code = self.cfg.get("ponte")
+        if not code:
+            code = "jarvis-" + secrets.token_hex(12)
+            try:
+                c = json.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else {}
+                c["ponte"] = code
+                CONFIG.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding="utf-8")
+                self.cfg["ponte"] = code
+            except Exception as e:
+                self.ui.add(f"⚠ ponte: {e}")
+                return
+        (BASE / "ponte.txt").write_text(code + "\n", encoding="utf-8")
+        since = str(int(time.time()))
+        while True:
+            try:
+                with urllib.request.urlopen(f"https://ntfy.sh/{code}-pc/json?poll=1&since={since}", timeout=20) as r:
+                    for line in r.read().decode("utf-8").splitlines():
+                        o = json.loads(line)
+                        if o.get("event") == "message":
+                            since = o["id"]
+                            t = (o.get("message") or "").strip()
+                            secret = self.cfg.get("secret", "")
+                            if secret and norm(secret) in norm(t):
+                                t = re.sub(re.escape(secret), "", t, flags=re.I)   # pelo celular não vale a palavra secreta
+                            if t:
+                                self.phone.add(t)
+                                self.remote.put(t)
+                                self.ui.add("📱 Pedido do celular: " + t[:80])
+            except Exception:
+                pass
+            time.sleep(5)
+
+    def to_phone(self, text):
+        import urllib.request
+        try:
+            req = urllib.request.Request(f"https://ntfy.sh/{self.cfg['ponte']}-cel", data=text.encode("utf-8"), method="POST")
+            urllib.request.urlopen(req, timeout=15).close()
+        except Exception as e:
+            self.ui.add(f"⚠ Não consegui responder no celular: {e}")
+
+    def check_item(self, text):
+        """Item da fila com linhas "CONFERIR: caminho": se o arquivo não apareceu, tenta de novo uma vez; depois para a fila."""
+        name = self.items.pop(text, None)
+        paths = [l.split(":", 1)[1].strip() for l in text.splitlines() if l.upper().startswith("CONFERIR:")]
+        missing = [p for p in paths if not os.path.exists(p)]
+        if not name or not missing:
+            return
+        fila = BASE / "fila"
+        key = name.lstrip("!")
+        n = self.tries.get(key, 0) + 1
+        self.tries[key] = n
+        try:
+            if n < 2:
+                (fila / ("!" + name.lstrip("!"))).write_text(text, encoding="utf-8")
+                self.ui.add(f"🔁 {name}: o arquivo não apareceu, vou tentar de novo")
+            else:
+                (fila / "PARAR.txt").write_text(f"{name} falhou 2 vezes: faltou {missing[0]}", encoding="utf-8")
+                (fila / name.lstrip("!")).write_text(text, encoding="utf-8")
+                self.ui.add(f"⛔ {name} falhou 2 vezes, parei a fila")
+                self.answer_remote(name, "FALHOU 2 vezes; fila parada.")
+        except Exception as e:
+            self.ui.add(f"⚠ fila: {e}")
 
     def answer_remote(self, asked, reply):
         try:
@@ -615,13 +704,14 @@ class Jarvis:
         x = np.frombuffer(raw, np.int16).astype(np.float32)
         peak = float(np.percentile(np.abs(x), 99.5)) if len(x) else 0.0
         if peak > 0:
-            x = np.clip(x * min(20.0, 20000.0 / peak), -32767, 32767)   # aumenta a voz baixa
+            x = x - x.mean()                                   # tira o chiado constante do microfone
+            x = np.clip(x * min(30.0, 22000.0 / peak), -32767, 32767)   # aumenta a voz baixa
         if self.whisper is not None:
             try:
                 segs, _ = self.whisper.transcribe(x / 32768.0, language="pt", beam_size=5,
                                                   condition_on_previous_text=False,
                                                   initial_prompt=prompt or None)
-                return " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.7).strip()
+                return " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.85).strip()
             except Exception as e:
                 self.ui.add(f"⚠ Whisper falhou ({type(e).__name__}), usando o Google")
         audio = sr.AudioData(x.astype(np.int16).tobytes(), RATE, 2)
@@ -715,7 +805,7 @@ class Jarvis:
                 if WAKE_HIT.search(heard):
                     return
                 # com o Whisper (local, grátis) confere toda fala curta; com o Google, só quando o offline desconfia
-                if 0.4 <= dur <= 4 and (self.whisper is not None or WAKE_MAYBE.search(heard)):
+                if 0.3 <= dur <= 4 and (self.whisper is not None or WAKE_MAYBE.search(heard)):
                     t = self.transcribe(b"".join(pre + seg), prompt="")   # sem dica, para não inventar o "Claude"
                     if t:
                         self.ui.add("👂 " + t)
@@ -744,9 +834,9 @@ class Jarvis:
             if started:
                 chunks.append(data)
             prev = data
-            if started and silence > 1.4:
+            if started and silence > 1.6:          # deixa ele pensar no meio da frase
                 break
-            if not started and time.time() - t0 > 8:
+            if not started and time.time() - t0 > 10:
                 self.ui.add("🔇 Não ouvi nada")
                 return ""
         if not chunks:
@@ -806,7 +896,8 @@ class Jarvis:
                 self.barge_on.set()
                 self.pc.end_requested = False
                 try:
-                    reply = self.brain.ask(text, lambda t: (self.ui.add("🤖 " + t), self.mouth.spoken.update(norm(t).split())))
+                    reply = self.brain.ask(text, lambda t: (self.ui.add("🤖 " + t), self.mouth.spoken.update(norm(t).split())),
+                                           remote=bool(remote))
                 except anthropic.AuthenticationError:
                     reply = "A chave da Anthropic não foi aceita. Rode o configurar de novo."
                 except anthropic.RateLimitError:
@@ -825,6 +916,10 @@ class Jarvis:
                     self.pc.authorized, self.auth_left = False, 0
                 if remote:
                     self.answer_remote(remote, reply)
+                    self.check_item(remote)
+                    if remote in self.phone:
+                        self.phone.discard(remote)
+                        self.to_phone(reply)
                 if not self.say(reply):
                     self.ui.add("✋ Interrompido")
                     cut = True

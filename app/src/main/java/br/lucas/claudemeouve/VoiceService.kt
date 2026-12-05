@@ -74,7 +74,26 @@ class VoiceService : Service() {
         tts = TextToSpeech(this) { s ->
             if (s == TextToSpeech.SUCCESS) { tts?.language = Locale("pt", "BR"); tts?.setSpeechRate(1.1f); ttsReady = true }
         }
+        startPonte()
     }
+
+    /** Respostas do Jarvis do PC: aparecem na tela e, se o app estiver só esperando, são faladas. */
+    @Volatile private var ponteOn = true
+    private fun startPonte() = Thread {
+        while (ponteOn) {
+            val code = store.ponte
+            if (code.isNotBlank()) try {
+                val since = store.ponteDesde.ifBlank { (System.currentTimeMillis() / 1000).toString() }
+                val (last, msgs) = Ponte.poll(code, "cel", since)
+                store.ponteDesde = last
+                for (m in msgs) main.post {
+                    Bus.log("💻 PC: $m")
+                    if (st == St.WAKE && ttsReady) tts?.speak("O computador disse: $m", TextToSpeech.QUEUE_ADD, null, "pc" + System.nanoTime())
+                }
+            } catch (_: Exception) {}
+            Thread.sleep(15000)
+        }
+    }.start()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
@@ -322,6 +341,7 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         st = St.OFF; gen++
+        ponteOn = false
         Bus.interrupt = null
         ClaudeClient.cancel = true
         Bus.running = false

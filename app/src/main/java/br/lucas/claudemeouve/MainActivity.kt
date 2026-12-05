@@ -77,6 +77,11 @@ class MainActivity : Activity() {
         secretEt = field("Ex.: abacaxi azul", store.secret)
         button("Salvar palavra secreta") { store.secret = secretEt.text.toString(); toast("Palavra secreta salva") }
 
+        text("Ponte com o PC", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
+        text("Cole aqui o código da ponte do Jarvis do computador. Aí você pede coisas do PC pelo celular e ouve a resposta aqui.", 14f, mute)
+        val ponteEt = field("Código da ponte", store.ponte)
+        button("Salvar código da ponte") { store.ponte = ponteEt.text.toString(); store.ponteDesde = ""; toast("Ponte salva") }
+
         text("Controle total do celular", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
         text("Deixa ele ler a tela, tocar, digitar e rolar por você. Se o Android disser \"configuração restrita\": vá em Configurações > Apps > Claude, me ouve? > menu ⋮ > Permitir configurações restritas, e tente de novo.", 14f, mute)
         a11yBtn = button("Ativar controle da tela (Acessibilidade)") {

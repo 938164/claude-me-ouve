@@ -50,6 +50,8 @@ class Actions(private val ctx: Context, private val store: Store) {
         tool("alarme", "Cria um alarme.", JSONObject().put("hora", i("0-23")).put("minuto", i("0-59")).put("titulo", s("Nome")), listOf("hora", "minuto"))
         tool("timer", "Começa um timer.", JSONObject().put("segundos", i("Duração")).put("titulo", s("Nome")), listOf("segundos"))
         tool("lanterna", "Liga ou desliga a lanterna.", JSONObject().put("ligar", b("true liga")), listOf("ligar"))
+        tool("pedir_ao_pc", "Manda uma tarefa para o Jarvis do computador do Lucas (o Claude que controla o PC Windows dele). Use quando o Lucas pedir algo no computador ou no PC. Escreva o pedido completo e claro. Nunca coloque a palavra secreta no pedido: ações sensíveis no PC são liberadas lá. A resposta do PC chega depois, sozinha.",
+            JSONObject().put("pedido", s("O que o PC deve fazer")), listOf("pedido"))
         tool("encerrar_conversa", "Use quando o Lucas se despedir; o assistente volta a esperar ser chamado.")
     }
 
@@ -84,6 +86,12 @@ class Actions(private val ctx: Context, private val store: Store) {
                 val f = norm(input.getString("filtro"))
                 apps().filter { norm(it.first).contains(f) || it.second.contains(f) }.take(15)
                     .joinToString("; ") { "${it.first} (${it.second})" }.ifEmpty { "Nenhum app com \"$f\"." }
+            }
+            "pedir_ao_pc" -> {
+                val code = store.ponte
+                if (code.isBlank()) "A ponte com o PC está desligada. Peça ao Lucas para colocar o código da ponte no app."
+                else if (Ponte.send(code, "pc", input.getString("pedido"))) "Mandei para o computador. Quando ele terminar, a resposta aparece aqui."
+                else "Não consegui falar com o computador agora (sem internet?)."
             }
             "abrir_app" -> openApp(input.optString("pacote"), input.optString("nome"))
             "buscar_contato" -> findContact(input.getString("nome"))

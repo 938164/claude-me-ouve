@@ -14,6 +14,13 @@ class Store(ctx: Context) {
     var model: String
         get() = p.getString("model2", "claude-sonnet-5-5") ?: "claude-sonnet-5-5"
         set(v) = p.edit().putString("model2", v).apply()
+    /** Código da ponte celular <-> PC (o mesmo do config.json do PC, campo "ponte"). */
+    var ponte: String
+        get() = p.getString("ponte", "") ?: ""
+        set(v) = p.edit().putString("ponte", v.trim()).apply()
+    var ponteDesde: String
+        get() = p.getString("ponte_desde", "") ?: ""
+        set(v) = p.edit().putString("ponte_desde", v).apply()
     var secret: String
         get() = p.getString("secret", "") ?: ""
         set(v) = p.edit().putString("secret", v.trim()).apply()
@@ -36,6 +43,28 @@ class Store(ctx: Context) {
     }
 
     fun clearHistory() = p.edit().remove("history").apply()
+}
+
+/** Ponte com o Jarvis do PC: mensagens curtas pelo ntfy.sh, num canal com nome secreto. */
+object Ponte {
+    fun send(code: String, side: String, text: String): Boolean = try {
+        val c = java.net.URL("https://ntfy.sh/$code-$side").openConnection() as java.net.HttpURLConnection
+        c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 10000; c.readTimeout = 10000
+        c.outputStream.use { it.write(text.toByteArray()) }
+        val ok = c.responseCode in 200..299; c.disconnect(); ok
+    } catch (e: Exception) { false }
+
+    /** Mensagens novas desde [since] (id ou "10m"). Devolve (último id, textos). */
+    fun poll(code: String, side: String, since: String): Pair<String, List<String>> {
+        val c = java.net.URL("https://ntfy.sh/$code-$side/json?poll=1&since=$since").openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 10000; c.readTimeout = 20000
+        var last = since; val out = mutableListOf<String>()
+        c.inputStream.bufferedReader().useLines { lines -> lines.forEach { l ->
+            val o = JSONObject(l)
+            if (o.optString("event") == "message") { last = o.getString("id"); out.add(o.optString("message")) }
+        } }
+        c.disconnect(); return last to out
+    }
 }
 
 /** Canal simples entre o serviço de voz e a tela. */
