@@ -48,7 +48,7 @@ SetLogLevel(-1)
 def load_config():
     cfg = {"anthropic_key": "", "secret": "", "model": "claude-sonnet-5-5",
            "janela": False, "ligar_com_windows": True, "whisper_modelo": "small",
-           "limite_por_pedido_usd": 0.15, "esforco": "low"}
+           "limite_por_pedido_usd": 0.20, "max_passos": 30, "esforco": "low"}
     if CONFIG.exists():
         cfg.update(json.loads(CONFIG.read_text(encoding="utf-8")))
     return cfg
@@ -473,7 +473,7 @@ class Brain:
         system = SYSTEM + f"\nAgora é {datetime.now():%A, %d/%m/%Y %H:%M}. Tela: {int(self.pc.w * self.pc.scale)}x{int(self.pc.h * self.pc.scale)} px."
         final = ""
         spent, limit = 0.0, float(self.cfg.get("limite_por_pedido_usd", 0.15))
-        for _ in range(15):
+        for _ in range(int(self.cfg.get("max_passos", 30))):
             if self.cancel:
                 return ""
             extra = {}
@@ -568,6 +568,14 @@ class Jarvis:
                     status.write_text(f"ligado {datetime.now():%d/%m %H:%M:%S} | {self.state} | modelo {self.cfg['model']}\n",
                                       encoding="utf-8")
                     last = time.time()
+                fila = BASE / "fila"          # pedidos em fila: um por arquivo, feitos em ordem quando ele está livre
+                if (not req.exists() and self.remote.empty() and self.state == "esperando" and fila.is_dir()
+                        and not (fila / "PARAR.txt").exists()):
+                    nxt = sorted(f for f in fila.glob("*.txt") if f.name != "PARAR.txt")
+                    if nxt:
+                        (fila / "feitos").mkdir(exist_ok=True)
+                        nxt[0].replace(req)
+                        (fila / "feitos" / nxt[0].name).write_text(datetime.now().isoformat(), encoding="utf-8")
                 if req.exists():
                     text = req.read_text(encoding="utf-8-sig").strip()
                     req.unlink()
