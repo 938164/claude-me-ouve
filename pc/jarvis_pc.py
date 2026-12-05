@@ -92,7 +92,7 @@ class Window:
             self.root.withdraw()
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#121110")
-        w, h = 400, 300
+        w, h = 420, 340
         sw = self.root.winfo_screenwidth()
         self.root.geometry(f"{w}x{h}+{sw - w - 20}+40")
         self.status = tk.Label(self.root, text="Ligando…", fg="#d97757", bg="#121110", font=("Segoe UI", 14, "bold"), anchor="w")
@@ -102,6 +102,12 @@ class Window:
         self.wake_now = threading.Event()
         tk.Button(self.root, text="Falar agora", command=self.wake_now.set, bg="#d97757", fg="white", bd=0,
                   font=("Segoe UI", 10, "bold")).pack(fill="x", padx=12, pady=4)
+        self.typed = queue.Queue()     # comandos digitados (texto em vez de voz)
+        self.entry = tk.Entry(self.root, bg="#1c1a18", fg="#f2ede6", insertbackground="#f2ede6", font=("Segoe UI", 11), bd=0)
+        self.entry.pack(fill="x", padx=12, pady=(2, 6), ipady=5)
+        self.entry.insert(0, "Digite um comando e aperte Enter")
+        self.entry.bind("<FocusIn>", lambda e: self.entry.get().startswith("Digite um comando") and self.entry.delete(0, "end"))
+        self.entry.bind("<Return>", self._send_typed)
         self.log = tk.Text(self.root, bg="#1c1a18", fg="#f2ede6", font=("Segoe UI", 10), wrap="word", height=8, bd=0)
         self.log.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         self.q = queue.Queue()
@@ -120,10 +126,17 @@ class Window:
                     os._exit(0)
                 if text == "mostrar":
                     self.root.deiconify(); self.root.lift()
+                    self.entry.focus_force()
             else:
                 self.log.insert("end", text + "\n")
                 self.log.see("end")
         self.root.after(100, self._pump)
+
+    def _send_typed(self, _=None):
+        t = self.entry.get().strip()
+        if t and not t.startswith("Digite um comando"):
+            self.typed.put(t)
+            self.entry.delete(0, "end")
 
     def set_status(self, t):
         self.q.put(("status", t))
@@ -775,7 +788,7 @@ class Jarvis:
         self.ui.wake_now.clear()
         seg, pre, words, in_speech, silence, last = [], [], "", False, 0.0, 0.0
         while True:
-            if self.ui.wake_now.is_set() or not self.remote.empty():
+            if self.ui.wake_now.is_set() or not self.remote.empty() or not self.ui.typed.empty():
                 return
             try:
                 data = self.ears.q.get(timeout=0.2)
@@ -826,7 +839,12 @@ class Jarvis:
         limit = self.ears.speech_limit()   # fixa o limite antes de ele falar
         chunks, prev, started, silence, t0 = [], None, False, 0.0, time.time()
         while time.time() - t0 < max_s:
-            data = self.ears.q.get()
+            if not started and not self.ui.typed.empty():
+                return ""           # ele digitou em vez de falar
+            try:
+                data = self.ears.q.get(timeout=0.25)
+            except queue.Empty:
+                continue
             level = float(np.abs(np.frombuffer(data, np.int16)).mean())
             self.ui.set_heard(f"mic {'|' * min(30, int(level / 30))}  (falando > {int(limit)})")
             if level > limit:
@@ -865,7 +883,7 @@ class Jarvis:
             self.state = "esperando"
             self.wait_wake()
             self.state = "conversando"
-            if self.remote.empty():
+            if self.remote.empty() and self.ui.typed.empty():
                 self.ui.add("🔔 Chamado")
                 self.say("Tô te ouvindo, Lucas.")
             misses = 0
@@ -874,9 +892,14 @@ class Jarvis:
                 remote = None
                 if not self.remote.empty():
                     remote = text = self.remote.get()
+                elif not self.ui.typed.empty():
+                    text = self.ui.typed.get()
+                    self.ui.add("⌨ " + text)
                 else:
                     text = self.listen(drain=not cut)
                 cut = False
+                if not text and not self.ui.typed.empty():
+                    continue
                 if not text:
                     misses += 1
                     if misses >= 2:
