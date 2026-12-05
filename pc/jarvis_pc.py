@@ -136,6 +136,11 @@ class Window:
 
     def add(self, t):
         print(t)
+        try:
+            with open(BASE / "log.txt", "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%d/%m %H:%M:%S} {t}\n")
+        except Exception:
+            pass
         self.q.put(("log", t))
 
 
@@ -449,18 +454,22 @@ class Jarvis:
         if not self.cfg["anthropic_key"] and not os.environ.get("ANTHROPIC_API_KEY"):
             ui.set_status("Falta a chave: rode configurar.bat")
             raise SystemExit
+        self.remote = queue.Queue()      # pedidos que chegam por arquivo (do Claude no chat)
+        self.state = "ligando: modelo de voz"
+        threading.Thread(target=self.watch_requests, daemon=True).start()
         self.model = Model(str(MODEL_DIR))
+        self.state = "ligando: microfone"
         self.ears = Ears(self.cfg.get("mic"))
         ui.add("🎤 Microfone: " + self.ears.name)
         self.whisper = None
         threading.Thread(target=self.load_whisper, daemon=True).start()
+        self.state = "ligando: voz"
         self.mouth = Mouth()
+        self.state = "ligando: tela"
         self.pc = Computer(self.cfg, ui)
         self.brain = Brain(self.cfg, self.pc, ui)
         self.auth_left = 0
-        self.remote = queue.Queue()      # pedidos que chegam por arquivo (do Claude no chat)
-        self.state = "ligando"
-        threading.Thread(target=self.watch_requests, daemon=True).start()
+        self.state = "pronto"
         self.interrupt_flag = threading.Event()
         self.barge_on = threading.Event()
         threading.Thread(target=self.barge_watch, daemon=True).start()
@@ -469,10 +478,11 @@ class Jarvis:
         """Pedido à distância: quem escrever pedido.txt na pasta acorda o Claude com esse pedido.
         A resposta vai para resposta.txt. status.txt mostra que ele está ligado."""
         req, status = BASE / "pedido.txt", BASE / "status.txt"
-        last = 0.0
+        last, shown = 0.0, ""
         while True:
             try:
-                if time.time() - last > 20:
+                if time.time() - last > 20 or shown != self.state:
+                    shown = self.state
                     status.write_text(f"ligado {datetime.now():%d/%m %H:%M:%S} | {self.state} | modelo {self.cfg['model']}\n",
                                       encoding="utf-8")
                     last = time.time()
