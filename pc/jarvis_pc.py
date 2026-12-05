@@ -375,11 +375,13 @@ class Brain:
         for _ in range(40):
             if self.cancel:
                 return ""
+            extra = {}
+            if "sonnet" in self.cfg["model"] or "opus" in self.cfg["model"]:
+                extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}   # Haiku não aceita
             resp = self.client.beta.messages.create(
                 model=self.cfg["model"],
                 max_tokens=16000,
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
+                **extra,
                 output_config={"effort": "medium"},
                 system=system,
                 tools=self.tools,
