@@ -200,17 +200,89 @@ class Mouth:
         return True
 
 
+# ---------------------------------------------------------------- telas (o jogo fica na dele)
+GAME_EXES = ("blackdesert64.exe", "blackdesert32.exe", "blackdesert.exe")
+BROWSER_EXES = ("msedge.exe", "chrome.exe", "firefox.exe", "opera.exe", "brave.exe")
+
+
+def windows_of(exes):
+    """Janelas visíveis dos programas pedidos: [(hwnd, exe, (l, t, r, b))]."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    out = []
+
+    def cb(hwnd, _):
+        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = k32.OpenProcess(0x1000, False, pid.value)
+        if not h:
+            return True
+        buf, n = ctypes.create_unicode_buffer(520), wintypes.DWORD(520)
+        ok = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+        k32.CloseHandle(h)
+        exe = os.path.basename(buf.value).lower() if ok else ""
+        if exe in exes:
+            r = wintypes.RECT()
+            u32.GetWindowRect(hwnd, ctypes.byref(r))
+            if r.right - r.left > 200 and r.bottom - r.top > 150:
+                out.append((hwnd, exe, (r.left, r.top, r.right, r.bottom)))
+        return True
+
+    proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)(cb)
+    u32.EnumWindows(proc, 0)
+    return out
+
+
+def monitor_of(rect, mons):
+    cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+    for i, m in enumerate(mons):
+        if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
+            return i
+    return None
+
+
 # ---------------------------------------------------------------- ferramentas do computador
 class Computer:
     def __init__(self, cfg, ui):
         self.cfg, self.ui = cfg, ui
         self.authorized = False
         self.end_requested = False
-        self.scale = 1.0
+        self.pick_screen()
+
+    def pick_screen(self):
+        """Escolhe a tela de trabalho: a principal, a não ser que o jogo esteja nela. Nunca a tela do jogo."""
         with mss.mss() as m:
-            mon = m.monitors[1]
-        self.w, self.h = mon["width"], mon["height"]
+            mons = m.monitors[1:]
+        game = {monitor_of(r, mons) for _, _, r in windows_of(GAME_EXES)} - {None}
+        want = self.cfg.get("tela_trabalho")          # opcional: número da tela (1, 2, 3...)
+        order = sorted(range(len(mons)), key=lambda i: (not (mons[i]["left"] == 0 and mons[i]["top"] == 0), i))
+        if isinstance(want, int) and 1 <= want <= len(mons):
+            order.insert(0, want - 1)
+        free = [i for i in order if i not in game] or order
+        self.mons, self.game_mons, self.idx = mons, game, free[0]
+        self.mon = mons[self.idx]
+        self.w, self.h = self.mon["width"], self.mon["height"]
         self.scale = min(1.0, 1024 / self.w)     # screenshots em até 1024px de largura (mais barato)
+        self.ui.add(f"🖥 Trabalhando na tela {self.idx + 1} de {len(mons)}" + (f" (jogo na tela {', '.join(str(g + 1) for g in sorted(game))})" if game else ""))
+
+    def bring_browser_here(self):
+        """Se o navegador abriu na tela do jogo (ou fora da tela de trabalho), traz para a tela de trabalho."""
+        if os.name != "nt":
+            return
+        import ctypes
+        u32 = ctypes.windll.user32
+        for hwnd, exe, r in windows_of(BROWSER_EXES):
+            if monitor_of(r, self.mons) != self.idx:
+                u32.ShowWindow(hwnd, 9)                                  # restaura
+                u32.SetWindowPos(hwnd, 0, self.mon["left"] + 40, self.mon["top"] + 40,
+                                 max(800, self.w - 80), max(600, self.h - 80), 0x0040)
+                u32.ShowWindow(hwnd, 3)                                  # maximiza na tela certa
+                u32.SetForegroundWindow(hwnd)
 
     def custom_tools(self):
         return [
@@ -233,7 +305,7 @@ class Computer:
     # --- membros do computer toolset
     def screenshot_b64(self, region=None):
         with mss.mss() as m:
-            raw = m.grab(m.monitors[1])
+            raw = m.grab(self.mon)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         if region:
             x0, y0, x1, y1 = [int(v / self.scale) for v in region]
@@ -246,7 +318,7 @@ class Computer:
         return base64.b64encode(buf.getvalue()).decode()
 
     def xy(self, c):
-        return int(c[0] / self.scale), int(c[1] / self.scale)
+        return self.mon["left"] + int(c[0] / self.scale), self.mon["top"] + int(c[1] / self.scale)
 
     def mods(self, text):
         return [k.strip().replace("super", "win") for k in text.split("+")] if text else []
@@ -276,7 +348,7 @@ class Computer:
             pyautogui.mouseUp()
         elif name == "cursor_position":
             x, y = pyautogui.position()
-            return f"x={int(x * self.scale)}, y={int(y * self.scale)}"
+            return f"x={int((x - self.mon['left']) * self.scale)}, y={int((y - self.mon['top']) * self.scale)}"
         elif name == "scroll":
             if inp.get("coordinate"):
                 pyautogui.moveTo(*self.xy(inp["coordinate"]))
@@ -321,7 +393,9 @@ class Computer:
                     webbrowser.open(alvo)
                 else:
                     os.startfile(alvo) if os.path.exists(alvo) else subprocess.Popen(f'start "" "{alvo}"', shell=True)
-                time.sleep(1.5)
+                time.sleep(2.5)
+                self.bring_browser_here()
+                time.sleep(0.5)
                 return f"Abri {alvo}."
             except Exception as e:
                 return f"Não consegui abrir: {e}"
@@ -351,6 +425,7 @@ Como agir:
 - Faça a tarefa inteira, do começo ao fim. Nunca diga "não posso" sem tentar.
 - Seja econômico: cada screenshot custa dinheiro. Use o menor número de passos. Tarefa simples (abrir site, programa ou aba) = chame abrir ou um atalho e pronto, sem screenshot.
 - Só tire screenshot quando precisar mesmo ver a tela (clicar em algo, ler algo, conferir um envio).
+- O PC tem 3 telas. Você vê e trabalha só na tela de trabalho. A tela 3 é do jogo Black Desert, que fica rodando sozinho: nunca clique nele, nunca use Alt+Tab, Win+D, Win+M nem minimize o jogo. Se o jogo aparecer no screenshot, use abrir de novo (o programa traz o navegador para a tela de trabalho).
 - Prefira atalhos e o menu Iniciar (tecla super, digitar o nome, Enter). Para sites, use abrir com o endereço. Nova aba: ctrl+t.
 - Ações sensíveis (enviar mensagem ou e-mail, pagar, comprar, apagar, publicar, confirmar algo importante, instalar, desligar): chame acao_sensivel antes. Se vier BLOQUEADO, pergunte curto, tipo "Pronto para enviar. Posso? Qual a palavra secreta?" e pare. Quando o Lucas disser a palavra, o sistema libera e você continua (tire um screenshot e siga). Nunca diga qual é a palavra.
 
@@ -391,6 +466,10 @@ class Brain:
                 msgs.append({"role": role, "content": t})
         while msgs and msgs[0]["role"] != "user":
             msgs.pop(0)
+        try:
+            self.pc.pick_screen()      # o jogo pode ter mudado de tela
+        except Exception as e:
+            self.ui.add(f"⚠ Telas: {e}")
         system = SYSTEM + f"\nAgora é {datetime.now():%A, %d/%m/%Y %H:%M}. Tela: {int(self.pc.w * self.pc.scale)}x{int(self.pc.h * self.pc.scale)} px."
         final = ""
         spent, limit = 0.0, float(self.cfg.get("limite_por_pedido_usd", 0.15))
