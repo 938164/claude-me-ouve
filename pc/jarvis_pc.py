@@ -458,9 +458,40 @@ class Jarvis:
         self.pc = Computer(self.cfg, ui)
         self.brain = Brain(self.cfg, self.pc, ui)
         self.auth_left = 0
+        self.remote = queue.Queue()      # pedidos que chegam por arquivo (do Claude no chat)
+        self.state = "ligando"
+        threading.Thread(target=self.watch_requests, daemon=True).start()
         self.interrupt_flag = threading.Event()
         self.barge_on = threading.Event()
         threading.Thread(target=self.barge_watch, daemon=True).start()
+
+    def watch_requests(self):
+        """Pedido à distância: quem escrever pedido.txt na pasta acorda o Claude com esse pedido.
+        A resposta vai para resposta.txt. status.txt mostra que ele está ligado."""
+        req, status = BASE / "pedido.txt", BASE / "status.txt"
+        last = 0.0
+        while True:
+            try:
+                if time.time() - last > 20:
+                    status.write_text(f"ligado {datetime.now():%d/%m %H:%M:%S} | {self.state} | modelo {self.cfg['model']}\n",
+                                      encoding="utf-8")
+                    last = time.time()
+                if req.exists():
+                    text = req.read_text(encoding="utf-8-sig").strip()
+                    req.unlink()
+                    if text:
+                        self.remote.put(text)
+                        self.ui.add("📨 Pedido pelo chat: " + text[:80])
+            except Exception:
+                pass
+            time.sleep(1)
+
+    def answer_remote(self, asked, reply):
+        try:
+            with open(BASE / "resposta.txt", "a", encoding="utf-8") as f:
+                f.write(f"[{datetime.now():%d/%m %H:%M:%S}] {asked}\n -> {reply}\n")
+        except Exception:
+            pass
 
     def load_whisper(self):
         """Whisper roda no próprio PC e entende voz baixa muito melhor. Se não estiver instalado, usa o Google."""
@@ -550,7 +581,7 @@ class Jarvis:
         self.ui.wake_now.clear()
         seg, pre, words, in_speech, silence, last = [], [], "", False, 0.0, 0.0
         while True:
-            if self.ui.wake_now.is_set():
+            if self.ui.wake_now.is_set() or not self.remote.empty():
                 return
             try:
                 data = self.ears.q.get(timeout=0.2)
@@ -637,13 +668,20 @@ class Jarvis:
 
     def run(self):
         while True:
+            self.state = "esperando"
             self.wait_wake()
-            self.ui.add("🔔 Chamado")
-            self.say("Tô te ouvindo, Lucas.")
+            self.state = "conversando"
+            if self.remote.empty():
+                self.ui.add("🔔 Chamado")
+                self.say("Tô te ouvindo, Lucas.")
             misses = 0
             cut = False
             while True:
-                text = self.listen(drain=not cut)
+                remote = None
+                if not self.remote.empty():
+                    remote = text = self.remote.get()
+                else:
+                    text = self.listen(drain=not cut)
                 cut = False
                 if not text:
                     misses += 1
@@ -685,6 +723,8 @@ class Jarvis:
                 self.auth_left -= 1
                 if self.auth_left <= 0:
                     self.pc.authorized, self.auth_left = False, 0
+                if remote:
+                    self.answer_remote(remote, reply)
                 if not self.say(reply):
                     self.ui.add("✋ Interrompido")
                     cut = True
