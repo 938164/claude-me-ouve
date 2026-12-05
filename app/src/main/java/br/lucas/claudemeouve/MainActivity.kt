@@ -66,6 +66,14 @@ class MainActivity : Activity() {
         text("Claude, me ouve?", 30f, bold = true)
         statusTv = text(Bus.status, 18f, clay, true)
         toggle = button("Ligar", true) { toggleService() }
+        val cmdEt = field("Ou digite um comando (ex.: manda o PC abrir o Flow)", "").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES }
+        button("Enviar comando") {
+            val t = cmdEt.text.toString().trim()
+            if (t.isEmpty()) return@button
+            if (!Bus.running) { toast("Toque em Ligar primeiro"); return@button }
+            startService(Intent(this, VoiceService::class.java).setAction(VoiceService.ACTION_TEXT).putExtra("texto", t))
+            cmdEt.setText("")
+        }
 
         text("Chave da Anthropic", 20f, bold = true).setPadding(0, dp(24), 0, dp(4))
         text("Fica guardada só neste celular.", 14f, mute)

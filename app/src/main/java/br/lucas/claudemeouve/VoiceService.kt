@@ -36,6 +36,7 @@ class VoiceService : Service() {
     companion object {
         const val ACTION_STOP = "stop"
         const val ACTION_HUSH = "hush"
+        const val ACTION_TEXT = "texto"
         private const val CH = "voz"
         private const val NOTIF = 1
     }
@@ -98,6 +99,16 @@ class VoiceService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
         if (intent?.action == ACTION_HUSH) { Bus.interrupt?.invoke(); return START_STICKY }
+        if (intent?.action == ACTION_TEXT) {
+            val t = intent.getStringExtra("texto").orEmpty().trim()
+            if (t.isNotEmpty()) main.post {
+                if (st == St.SPEAK || st == St.THINK) { gen++; ClaudeClient.cancel = true; tts?.stop() }
+                stopAllMics(); recognizer?.cancel()
+                Bus.log("⌨ $t")
+                handle(t)
+            }
+            return START_STICKY
+        }
         val type = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         ServiceCompat.startForeground(this, NOTIF, notification("Ligando…"), type)
         if (wakeLock == null) wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
