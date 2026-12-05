@@ -556,6 +556,7 @@ class Jarvis:
             ui.set_status("Falta a chave: rode configurar.bat")
             raise SystemExit
         self.remote = queue.Queue()      # pedidos que chegam por arquivo (do Claude no chat)
+        self.remote_busy = False
         self.items, self.tries = {}, {}  # item da fila -> nome do arquivo / tentativas
         self.state = "ligando: modelo de voz"
         threading.Thread(target=self.watch_requests, daemon=True).start()
@@ -747,13 +748,16 @@ class Jarvis:
                     loud += 1
                 else:
                     loud, baseline = 0, baseline * 0.9 + rms * 0.1
-                if loud >= 2:
+                if loud >= 2 and not self.remote_busy:
                     self._fire("voz"); continue
             # 2) palavras
             txt = json.loads(rec.Result())["text"] if rec.AcceptWaveform(data) else json.loads(rec.PartialResult())["partial"]
             fresh = [w for w in norm(txt).split() if len(w) >= 3 and w not in self.mouth.spoken]
             called = any(w.startswith(("claud", "clod", "clau")) for w in fresh)
-            if called or len(fresh) >= 2 or any(w in STOP_WORDS for w in fresh):
+            if self.remote_busy:      # tarefa do chat: barulho e TV não interrompem, só "Claude" ou "para"
+                if called or any(w in STOP_WORDS for w in fresh):
+                    self._fire(txt)
+            elif called or len(fresh) >= 2 or any(w in STOP_WORDS for w in fresh):
                 self._fire(txt)
 
     def _fire(self, why):
@@ -895,6 +899,7 @@ class Jarvis:
                 self.interrupt_flag.clear()
                 self.barge_on.set()
                 self.pc.end_requested = False
+                self.remote_busy = bool(remote)
                 try:
                     reply = self.brain.ask(text, lambda t: (self.ui.add("🤖 " + t), self.mouth.spoken.update(norm(t).split())),
                                            remote=bool(remote))
@@ -907,6 +912,7 @@ class Jarvis:
                 except anthropic.APIConnectionError:
                     reply = "Estou sem internet."
                 self.barge_on.clear()
+                self.remote_busy = False
                 if self.interrupt_flag.is_set():
                     self.ui.add("✋ Interrompido")
                     cut = True
