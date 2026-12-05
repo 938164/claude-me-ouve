@@ -47,7 +47,8 @@ SetLogLevel(-1)
 
 def load_config():
     cfg = {"anthropic_key": "", "secret": "", "model": "claude-sonnet-5-5",
-           "janela": False, "ligar_com_windows": True, "whisper_modelo": "small"}
+           "janela": False, "ligar_com_windows": True, "whisper_modelo": "small",
+           "limite_por_pedido_usd": 0.15, "esforco": "low"}
     if CONFIG.exists():
         cfg.update(json.loads(CONFIG.read_text(encoding="utf-8")))
     return cfg
@@ -201,7 +202,7 @@ class Computer:
         with mss.mss() as m:
             mon = m.monitors[1]
         self.w, self.h = mon["width"], mon["height"]
-        self.scale = min(1.0, 1280 / self.w)     # screenshots em até 1280px de largura
+        self.scale = min(1.0, 1024 / self.w)     # screenshots em até 1024px de largura (mais barato)
 
     def custom_tools(self):
         return [
@@ -339,8 +340,10 @@ SYSTEM = """Você é o Claude, o Jarvis pessoal do Lucas no computador Windows d
 Você controla o computador: vê a tela (screenshot), clica, digita, usa atalhos, rola, abre programas e sites, e roda PowerShell.
 
 Como agir:
-- Faça a tarefa inteira, do começo ao fim. Nunca diga "não posso" sem tentar. Depois de cada ação importante, tire um screenshot para conferir.
-- Prefira atalhos e o menu Iniciar quando for mais rápido (tecla super, digitar o nome, Enter). Para sites, use abrir com o endereço.
+- Faça a tarefa inteira, do começo ao fim. Nunca diga "não posso" sem tentar.
+- Seja econômico: cada screenshot custa dinheiro. Use o menor número de passos. Tarefa simples (abrir site, programa ou aba) = chame abrir ou um atalho e pronto, sem screenshot.
+- Só tire screenshot quando precisar mesmo ver a tela (clicar em algo, ler algo, conferir um envio).
+- Prefira atalhos e o menu Iniciar (tecla super, digitar o nome, Enter). Para sites, use abrir com o endereço. Nova aba: ctrl+t.
 - Ações sensíveis (enviar mensagem ou e-mail, pagar, comprar, apagar, publicar, confirmar algo importante, instalar, desligar): chame acao_sensivel antes. Se vier BLOQUEADO, pergunte curto, tipo "Pronto para enviar. Posso? Qual a palavra secreta?" e pare. Quando o Lucas disser a palavra, o sistema libera e você continua (tire um screenshot e siga). Nunca diga qual é a palavra.
 
 Como falar (tudo é lido em voz alta):
@@ -349,6 +352,16 @@ Como falar (tudo é lido em voz alta):
 - Ele pode te interromper a qualquer momento.
 - Projetos: quando ele quiser começar um projeto, diga "Lucas, estou abrindo o projeto tal" e proponha o primeiro passo.
 - Se ele se despedir, responda curto e chame encerrar_conversa."""
+
+
+PRICES = {"haiku": (0.10, 0.50), "sonnet": (2.0, 10.0), "opus": (4.0, 20.0)}   # US$ por milhão de tokens
+
+
+def cost(model, u):
+    pin, pout = next((v for k, v in PRICES.items() if k in model), PRICES["sonnet"])
+    cin = (u.input_tokens or 0) + (getattr(u, "cache_creation_input_tokens", 0) or 0) * 1.25 \
+        + (getattr(u, "cache_read_input_tokens", 0) or 0) * 0.1
+    return (cin * pin + (u.output_tokens or 0) * pout) / 1e6
 
 
 class Brain:
@@ -372,7 +385,8 @@ class Brain:
             msgs.pop(0)
         system = SYSTEM + f"\nAgora é {datetime.now():%A, %d/%m/%Y %H:%M}. Tela: {int(self.pc.w * self.pc.scale)}x{int(self.pc.h * self.pc.scale)} px."
         final = ""
-        for _ in range(40):
+        spent, limit = 0.0, float(self.cfg.get("limite_por_pedido_usd", 0.15))
+        for _ in range(15):
             if self.cancel:
                 return ""
             extra = {}
@@ -382,11 +396,13 @@ class Brain:
                 model=self.cfg["model"],
                 max_tokens=16000,
                 **extra,
-                output_config={"effort": "medium"},
+                cache_control={"type": "ephemeral"},    # reaproveita o que já foi enviado: bem mais barato
+                output_config={"effort": self.cfg.get("esforco", "low")},
                 system=system,
                 tools=self.tools,
                 messages=msgs,
             )
+            spent += cost(self.cfg["model"], resp.usage)
             if self.cancel:
                 return ""
             if resp.stop_reason == "refusal":
@@ -414,9 +430,13 @@ class Brain:
             final = " ".join(said).strip()
             if resp.stop_reason != "tool_use" or not results:
                 break
+            if spent >= limit:
+                final = f"Parei para não gastar demais: esse pedido já custou {spent * 100:.0f} centavos de dólar."
+                break
             msgs.append({"role": "assistant", "content": resp.content})   # sem editar nada: só acrescenta
             msgs.append({"role": "user", "content": results})
         final = final or "Feito."
+        self.ui.add(f"💲 Esse pedido custou US$ {spent:.4f}")
         self.history.append(("assistant", final))
         return final
 
