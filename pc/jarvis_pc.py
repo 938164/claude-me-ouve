@@ -135,7 +135,10 @@ class Window:
         self.q.put(("heard", t))
 
     def add(self, t):
-        print(t)
+        try:
+            print(t)
+        except Exception:
+            pass
         try:
             with open(BASE / "log.txt", "a", encoding="utf-8") as f:
                 f.write(f"{datetime.now():%d/%m %H:%M:%S} {t}\n")
